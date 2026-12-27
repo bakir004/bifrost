@@ -10,7 +10,7 @@ foreign {
 }
 
 // Hand all free RAM to your allocator: from the end of the kernel to the
-// start of the user region (the last 2 MB, see programs.odin).
+// start of the user region (the last 2 MB, see user_programs.odin).
 memory_init :: proc() {
 	start := uintptr(&stack_top)
 	allocator_init(&my_allocator, ([^]u8)(rawptr(start))[:pool_start() - start]) // up to the page pool

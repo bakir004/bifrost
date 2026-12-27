@@ -44,7 +44,7 @@ foreign {
 //   0-1 GB  devices  -> device memory, kernel only, no code
 //   1-2 GB  RAM      -> 2 MB blocks, kernel only (user programs: nothing)
 // Everything above 2 GB stays unmapped here. Each user program's table
-// (kernel/vm.odin) copies entries 0 and 1, so the kernel is reachable from
+// (kernel/mem_vm.odin) copies entries 0 and 1, so the kernel is reachable from
 // inside every program, and adds the program's own pages at USER_BASE.
 mmu_init :: proc "contextless" () {
 	#assert(board.RAM_START == 1 * GB && board.RAM_END <= 2 * GB) // the map below assumes this

@@ -12,7 +12,7 @@ import "kernel:drivers/timer"
 //   [ bifrost ]  shell   clock   idle  [ spin ]  clock4 00:01        [ up 00:00:07 ]
 //    iris   subtle on surface      running task:              gold on overlay
 //                                  dark on its own color
-// (Colors: the STATUS_* and CLOCK_* roles in theme.odin.)
+// (Colors: the STATUS_* and CLOCK_* roles in screen_theme.odin.)
 
 bar_height :: proc "contextless" () -> int { return char_h() + 2 * (char_h() / 6) } // padding: 1/6 row each side
 bar_top    :: proc "contextless" () -> int { return HEIGHT - bar_height() }

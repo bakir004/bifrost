@@ -1,7 +1,7 @@
 package arch
 
 // Decoding what the CPU reports when it takes an exception. The handler that
-// decides what to DO about it is in the core (kernel/crash.odin).
+// decides what to DO about it is in the core (kernel/trap_exceptions.odin).
 
 // Which kind of vector slot it came through (slot % 4).
 EXCEPTION_KINDS := [4]string{"synchronous", "IRQ", "FIQ", "SError"}

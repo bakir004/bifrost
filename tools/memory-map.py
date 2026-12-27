@@ -39,12 +39,12 @@ def size(name): return syms[name][1]
 KB, MB, GB = 1 << 10, 1 << 20, 1 << 30
 RAM_START, RAM_END = 0x4000_0000, 0x4800_0000
 pool_start, pool_end = addr("__pool_start"), addr("__pool_end")
-USER_BASE = 0x1_0000_0000          # kernel/vm.odin (from the Makefile)
+USER_BASE = 0x1_0000_0000          # kernel/mem_vm.odin (from the Makefile)
 USER_STACK_TOP, USER_STACK = USER_BASE + MB, 16 * KB
 # The example program: `heap`, the one that uses its heap (programs/heap).
 prog_bin = os.path.join(ROOT, "build", "programs", "heap.bin")
 prog_size = os.path.getsize(prog_bin) if os.path.exists(prog_bin) else 16 * KB
-code_end = USER_BASE + ((prog_size + 4095) // 4096) * 4096   # heap_start(image), kernel/vm.odin
+code_end = USER_BASE + ((prog_size + 4095) // 4096) * 4096   # heap_start(image), kernel/mem_vm.odin
 HEAP_EXAMPLE = 48 * KB                                         # what `run heap` grows it to
 heap_end = code_end + HEAP_EXAMPLE
 stack_bottom = USER_STACK_TOP - USER_STACK

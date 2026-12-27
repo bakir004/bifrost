@@ -23,7 +23,7 @@ SECTIONS
 
     /* ... and ends where the page pool starts (POOL_BASE, from the Makefile).
        The pool, up to the end of RAM, is handed out as 4 KB pages: user
-       programs' memory and their page tables (kernel/pages.odin). */
+       programs' memory and their page tables (kernel/mem_pages.odin). */
     __pool_start = POOL_BASE;
     __pool_end   = POOL_BASE + POOL_SIZE;
 

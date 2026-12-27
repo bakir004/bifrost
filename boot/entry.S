@@ -204,7 +204,7 @@ irq_entry:
     save_frame
     mov     x0, sp
     mov     x29, #0         // end debugger backtraces here
-    bl      irq_handler     // kernel/irq.odin
+    bl      irq_handler     // kernel/trap_irq.odin
     mov     sp, x0          // <- the switch: from here on we restore THAT task
     restore_frame
     eret                    // jump back to ELR_EL1 with the flags from SPSR_EL1
@@ -218,7 +218,7 @@ sync_entry:
     save_frame
     mov     x0, sp
     mov     x29, #0
-    bl      sync_handler    // kernel/syscall.odin
+    bl      sync_handler    // kernel/trap_syscall.odin
     mov     sp, x0
     restore_frame
     eret                    // continues after the `svc` (ELR already points there)

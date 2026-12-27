@@ -1,5 +1,5 @@
 // The text font: anti-aliased glyph images made by tools/make-font.py
-// (see kernel/font_data.odin for what's where). Read-only data, like the
+// (see kernel/screen_font_data.odin for what's where). Read-only data, like the
 // programs in programs.S.
 .section .rodata.font, "a"
 .balign 16

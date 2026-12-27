@@ -3,7 +3,7 @@ package kernel
 import "kernel:drivers/uart"
 
 // Every character goes to two places: the serial port (your terminal) and the
-// screen (console.odin).
+// screen (screen_console.odin).
 putc :: proc "contextless" (c: u8) {
 	uart.putc(c)
 	screen_putc(c)
@@ -16,7 +16,7 @@ putc :: proc "contextless" (c: u8) {
 // apart would need Odin's full type table in the kernel.)
 //
 // Strings may contain color markup:
-//   "plain #love[pink-red text] plain"     a theme color by name (theme.odin)
+//   "plain #love[pink-red text] plain"     a theme color by name (screen_theme.odin)
 //   "plain #ff00dd[pink text] plain"       any color, as 6 hex digits
 // `#` + a name or 6 hex digits + `[` starts a color; `]` goes back to the
 // previous one. Colors can nest: "#love[red #foam[cyan] red again]", and the

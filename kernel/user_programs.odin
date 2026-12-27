@@ -3,7 +3,7 @@ package kernel
 // =============================================================================
 // User programs: built separately (programs/, see the Makefile), all linked at
 // USER_BASE, and included in the kernel image as plain data (boot/programs.S).
-// `run NAME` copies a program's bytes into fresh pages (vm.odin: load_program)
+// `run NAME` copies a program's bytes into fresh pages (mem_vm.odin: load_program)
 // and starts it in its own address space.
 // =============================================================================
 

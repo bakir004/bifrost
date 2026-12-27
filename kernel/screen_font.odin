@@ -2,7 +2,7 @@ package kernel
 
 // =============================================================================
 // The text font: JetBrains Mono, pre-rendered at several sizes by
-// tools/make-font.py into assets/font.bin (glyph images) and font_data.odin
+// tools/make-font.py into assets/font.bin (glyph images) and screen_font_data.odin
 // (the table of sizes). Each zoom level is one of those sizes: a real,
 // sharp rendering at that size rather than bigger pixels.
 //

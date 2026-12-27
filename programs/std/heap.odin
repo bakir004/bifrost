@@ -6,7 +6,7 @@ import "core:mem"
 // =============================================================================
 // The program's allocator: what make / new / append / free / delete use.
 //
-// The same algorithm as the kernel's my_alloc / my_free (kernel/alloc.odin):
+// The same algorithm as the kernel's my_alloc / my_free (kernel/mem_heap.odin):
 // a free list sorted by address, first fit, neighbours merged on free. The
 // difference is where the memory comes from. The kernel's allocator owns a
 // fixed range of RAM; this one owns only the program's HEAP, and starts with

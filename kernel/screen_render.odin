@@ -4,7 +4,7 @@ import "kernel:drivers/ramfb"
 
 // =============================================================================
 // Pixels: the framebuffer and drawing glyphs into it. Knows nothing about
-// text buffers or scrolling (that's console.odin).
+// text buffers or scrolling (that's screen_console.odin).
 // =============================================================================
 
 // The framebuffer: just an array in our RAM. 4 bytes per pixel (0x00RRGGBB).
@@ -22,7 +22,7 @@ screen_init :: proc "contextless" () -> bool {
 }
 
 // ---- Drawing text. Each character gets one cell of the current font size
-// (font.odin): 17x32 pixels at the default 28 px.
+// (screen_font.odin): 17x32 pixels at the default 28 px.
 char_w :: proc "contextless" () -> int { return font().cell_w }
 char_h :: proc "contextless" () -> int { return font().cell_h }
 cols   :: proc "contextless" () -> int { return WIDTH / char_w() }  // 112 at 28 px

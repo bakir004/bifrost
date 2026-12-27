@@ -9,7 +9,7 @@ Needs Pillow (pip install pillow), which rasterizes the font with FreeType.
 Writes two files, both kept in the project so a normal build needs no Python:
 
     assets/font.bin        the glyph images, all sizes one after another
-    kernel/font_data.odin  where each size starts in font.bin, and its cell size
+    kernel/screen_font_data.odin  where each size starts in font.bin, and its cell size
 
 Every glyph is rendered into a full character cell (cell_w x cell_h), one byte
 per pixel: 0 = background, 255 = fully covered by the letter, in between =
@@ -99,8 +99,8 @@ FONT_SIZES := [?]Font_Size{{
 DEFAULT_FONT_SIZE :: {SIZES.index(DEFAULT_SIZE)} // index into FONT_SIZES: {DEFAULT_SIZE} px
 FONT_BIN_SIZE     :: {len(blob)}
 '''
-    with open(os.path.join(ROOT, "kernel", "font_data.odin"), "w") as f:
+    with open(os.path.join(ROOT, "kernel", "screen_font_data.odin"), "w") as f:
         f.write(odin)
-    print(f"wrote assets/font.bin ({len(blob)} bytes) and kernel/font_data.odin")
+    print(f"wrote assets/font.bin ({len(blob)} bytes) and kernel/screen_font_data.odin")
 
 main()

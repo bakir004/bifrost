@@ -190,7 +190,13 @@ kernel/      the kernel (Odin)
   arch/      ARM64: page tables, trap frames, exception decoding
   drivers/   gic, timer, uart, virtio, keyboard, ramfb
   board/     QEMU virt's memory map
-  *.odin     scheduler, system calls, memory, console, shell, status bar, theme
+  mem_*      the kernel heap, the page pool, programs' address spaces
+  screen_*   drawing, the text console, font, theme, status bar, print
+  task_*     the scheduler and sleeping
+  trap_*     what the exception vectors call: interrupts, system calls, crashes
+  user_*     the built-in user programs
+  shell*     the shell and its key handling
+  main.odin  kmain: the boot sequence
 programs/    user programs, each built and linked separately
   std/       their standard library and startup code
 assets/      font.bin, the pre-rendered font
@@ -213,10 +219,10 @@ current build (needs matplotlib).
 
 ### Changing the font or the colors
 
-- **Colors**: everything comes from `kernel/theme.odin` (the Rosé Pine palette
+- **Colors**: everything comes from `kernel/screen_theme.odin` (the Rosé Pine palette
   and which role uses which color).
 - **Font**: `tools/make-font.py` renders a TrueType font into `assets/font.bin`
-  and `kernel/font_data.odin`. Edit its `SIZES`, `DEFAULT_SIZE`, `LINE_HEIGHT`
+  and `kernel/screen_font_data.odin`. Edit its `SIZES`, `DEFAULT_SIZE`, `LINE_HEIGHT`
   or `GAMMA`, or pass another `.ttf`, and run it (it needs `pip install pillow`).
   The output is kept in the project, so a normal build doesn't need Python.
 
@@ -226,7 +232,7 @@ current build (needs matplotlib).
    (copy `programs/counter`).
 2. Add `NAME` to `PROGRAMS` in the `Makefile`.
 3. Add `program NAME` to `boot/programs.S`.
-4. Add it to `kernel/programs.odin` (the two symbols, `PROGRAM_NAMES`, and
+4. Add it to `kernel/user_programs.odin` (the two symbols, `PROGRAM_NAMES`, and
    `program_image`).
 
 ## Credits

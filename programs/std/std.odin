@@ -7,7 +7,7 @@ package std
 // Programs are built and linked SEPARATELY from the kernel (see the Makefile),
 // so nothing here can call kernel code or touch kernel memory. The only way
 // in is `svc`, through syscall() in start.S. Numbers must match
-// kernel/syscall.odin.
+// kernel/trap_syscall.odin.
 // =============================================================================
 
 SYS_WRITE :: 1

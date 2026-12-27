@@ -8,7 +8,7 @@ import "kernel:arch"
 //
 // It manages the page pool, the last 16 MB of RAM (linker.ld). Every page a
 // user program gets, and every page table, comes from here. The kernel heap
-// (alloc.odin) is a separate layer for small, odd-sized kernel objects.
+// (mem_heap.odin) is a separate layer for small, odd-sized kernel objects.
 //
 // Free pages form a linked list, and the link is stored INSIDE each free
 // page, so the list costs no memory of its own. Taking or returning a page is
