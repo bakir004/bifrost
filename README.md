@@ -1,0 +1,227 @@
+# Bifrost
+
+A small operating system for 64-bit ARM, written from scratch in [Odin](https://odin-lang.org).
+It runs on QEMU's `virt` machine, directly on an Apple Silicon Mac's CPU through
+Apple's Hypervisor framework.
+
+In Norse mythology, Bifröst is the bridge between the world of humans and the
+world of the gods. Bifrost is the bridge between your programs and the
+hardware: every system call crosses it, from user mode (EL0) into the kernel
+(EL1) and back.
+
+![memory layout](memory-layout.png)
+
+## What it does
+
+- **Screen and text**: a 1920×1080 framebuffer (QEMU's `ramfb`), anti-aliased
+  JetBrains Mono at 11 sizes (Cmd + / Cmd − to zoom), scrollback
+  (Shift+Up/Down), color markup (`#love[error]`, `#ff00dd[any hex]`), and the
+  Rosé Pine color theme.
+- **Keyboard**: a virtio input driver, interrupt-driven.
+- **Interrupts and time**: GICv3, the ARM generic timer, exact sleeps with an
+  idle task that halts the CPU (`wfi`) when nothing is ready.
+- **Tasks**: preemptive round-robin multitasking with 50 ms time slices. Each
+  task has its own stack and saved registers (a trap frame); a status bar at the
+  bottom shows them all, with the running one highlighted.
+- **Memory**:
+  - a kernel heap with a first-fit, address-sorted, merging free-list allocator
+    behind Odin's `make` / `new` / `free`
+  - a 4 KB page allocator for the last 16 MB of RAM
+  - the MMU on, with caches and per-page permissions
+- **User programs**: they run at EL0 in their **own address space** (one page
+  table each), all linked at the same virtual address. They reach the kernel
+  only through system calls: `write`, `sleep`, `exit`, `sbrk` (heap) and
+  `panic`. A program that crashes, reads kernel memory, touches unmapped memory
+  or tries a privileged instruction is ended; everything else keeps running.
+- **Programs get a standard library** (`programs/std`): `std.print`,
+  `std.printf("count = {}\n", n)`, a heap allocator for `make` / `append`, and
+  Odin's bounds-check messages routed to the kernel.
+
+## Running Bifrost
+
+Bifrost is built for 64-bit ARM, but **you don't need an ARM computer to run
+it**. QEMU emulates the whole machine (an ARM CPU plus the `virt` board's
+devices), so it runs on Linux, Windows and macOS, on Intel/AMD as well as ARM
+hosts. The only difference is speed:
+
+| Your computer | How QEMU runs Bifrost | Speed |
+|---|---|---|
+| Apple Silicon Mac (M1 and later) | directly on the CPU, through Apple's Hypervisor framework (`hvf`) | fast |
+| Linux on ARM64 (e.g. Raspberry Pi 5, ARM servers) | directly on the CPU, through KVM (`kvm`), *untested* | fast |
+| **Intel/AMD PC (Linux, Windows), Intel Mac** | **emulated**: QEMU translates every ARM instruction into x86 instructions (`tcg`) | slower, but fine for the shell and the demos |
+
+An x86 CPU can't run ARM instructions itself, so on Intel/AMD hosts there's no
+hardware acceleration: QEMU's translator (TCG) does all the work. Bifrost is
+regularly tested in that mode too.
+
+### Option 1: run a ready-made kernel (just QEMU needed)
+
+The whole OS (kernel, font and all the programs) is one file:
+`build/kernel.elf`, about 740 KB. If someone gives you that file (or you
+download it from a release), you only need QEMU.
+
+**Install QEMU:**
+
+| System | Command |
+|---|---|
+| macOS | `brew install qemu` |
+| Debian, Ubuntu | `sudo apt install qemu-system-arm` (includes `qemu-system-aarch64`) |
+| Fedora | `sudo dnf install qemu-system-aarch64` |
+| Arch | `sudo pacman -S qemu-system-aarch64` |
+| Windows | the installer from [qemu.org/download](https://www.qemu.org/download/#windows) |
+
+**Run it** (in the folder with `kernel.elf`). This works on every host,
+Intel/AMD included:
+
+```sh
+qemu-system-aarch64 -machine virt,gic-version=3 -cpu cortex-a72 -m 128M \
+  -device ramfb -global virtio-mmio.force-legacy=false -device virtio-keyboard-device \
+  -serial stdio -kernel kernel.elf
+```
+
+On Windows, write it on one line (without the `\`), and run
+`qemu-system-aarch64.exe` from the folder QEMU was installed to (or add that
+folder to your `PATH`).
+
+**Faster, on an ARM host:** replace `-cpu cortex-a72` with
+`-accel hvf -cpu host` on an Apple Silicon Mac, or `-accel kvm -cpu host` on
+ARM64 Linux.
+
+What each part means:
+
+| Option | Why |
+|---|---|
+| `-machine virt,gic-version=3` | the board Bifrost is written for, with the GICv3 interrupt controller |
+| `-cpu cortex-a72` | an ARMv8 CPU to emulate (`host` = use the real one) |
+| `-m 128M` | the amount of RAM Bifrost expects |
+| `-device ramfb` | the screen |
+| `-device virtio-keyboard-device` (+ the `-global` before it) | the keyboard, as a modern virtio device |
+| `-serial stdio` | the serial port, connected to your terminal |
+| `-kernel kernel.elf` | QEMU loads the kernel into RAM and starts it: no disk or boot loader needed |
+
+### Option 2: build it from source
+
+You need Odin, Clang, LLD (the LLVM linker), `llvm-objcopy` and QEMU:
+
+```sh
+# macOS
+brew install qemu odin llvm lld     # clang comes with Xcode's command line tools
+
+# Debian / Ubuntu (get Odin from https://odin-lang.org/docs/install/)
+sudo apt install qemu-system-arm clang lld llvm make
+```
+
+Then, in the project folder:
+
+```sh
+make run              # build and boot (Apple Silicon Mac: uses hvf)
+make run ACCEL=tcg    # everywhere else: Intel/AMD hosts, Intel Macs, Linux.
+                      # Also useful on a Mac for debugging: `-d int` logging works
+make debug            # boot paused, waiting for a debugger on port 1234
+make clean
+```
+
+The Makefile uses `hvf` by default, which only exists on macOS, so **on any
+other computer add `ACCEL=tcg`**, or QEMU won't start.
+
+To debug with lldb: `make debug`, then in another terminal
+`lldb build/kernel.elf` and `gdb-remote 1234`.
+
+### Using the window
+
+QEMU opens a window with Bifrost's screen. **Type into that window**; the
+terminal shows the same output through the serial port (but doesn't take
+keyboard input for the shell).
+
+To stop: type `quit` (Bifrost powers the machine off and QEMU exits), close the
+window, or press Ctrl+C in the terminal.
+
+### If something goes wrong
+
+- **The window stays black (macOS).** QEMU's Cocoa window sometimes doesn't
+  show the screen at first. Switch to another console in QEMU's *View* menu and
+  back, and it appears.
+- **"invalid accelerator hvf"** or **"hvf not supported"**: you're not on an
+  Apple Silicon Mac. Use the command from option 1 as it is, or
+  `make run ACCEL=tcg`.
+- **Windows complains about `-serial stdio`**: leave that option out. The
+  serial port is only a copy of the output; everything works in the window.
+- **It's slow.** On an Intel/AMD host that's emulation, and expected: every
+  ARM instruction is translated. Typing and the demos are still usable.
+
+### Sharing your own build
+
+After `make`, give people `build/kernel.elf` together with the command from
+option 1. For example, attach it to a release on GitHub. Nothing else is
+needed: the font and the programs are inside the kernel image.
+
+## Using the shell
+
+```
+bf> help                 the list of commands
+bf> programs             the user programs
+bf> run heap             start one (it runs alongside the shell)
+bf> tasks                what's running
+bf> kill 3               end task 3
+bf> mem                  the kernel heap's free list and free pages
+bf> spawn                another clock task
+bf> echo #gold[hi]       print with color markup
+```
+
+The user programs are small demos and tests:
+
+| Program | What it shows |
+|---|---|
+| `hello` | system calls; three bad requests the kernel refuses |
+| `counter` | a global variable: two copies running at once each have their own |
+| `heap` | `make` / `append` on the program's own heap, freed memory being reused |
+| `spin` | an endless loop that still can't take over the CPU |
+| `crashme` | reads kernel memory: a permission fault ends it |
+| `peek` | reads unmapped memory in its own address space: a translation fault |
+| `sneaky` | tries to mask interrupts: a privileged instruction at EL0 |
+| `oob` | an index out of bounds: Odin's check, reported by the kernel |
+
+## How it's organized
+
+```
+boot/        assembly: entry point, exception vectors, MMU/cache helpers,
+             and .incbin of the programs and the font
+kernel/      the kernel (Odin)
+  arch/      ARM64: page tables, trap frames, exception decoding
+  drivers/   gic, timer, uart, virtio, keyboard, ramfb
+  board/     QEMU virt's memory map
+  *.odin     scheduler, system calls, memory, console, shell, status bar, theme
+programs/    user programs, each built and linked separately
+  std/       their standard library and startup code
+assets/      font.bin, the pre-rendered font
+tools/       make-font.py, memory-map.py, focus-qemu.sh
+linker.ld    the kernel's memory layout
+```
+
+The kernel image starts at `0x40080000`. Programs live at virtual address
+`0x1_0000_0000`, each in its own page table, which shares the kernel's mappings
+(kernel-only) so the kernel can run while any program's table is active.
+
+### Changing the font or the colors
+
+- **Colors**: everything comes from `kernel/theme.odin` (the Rosé Pine palette
+  and which role uses which color).
+- **Font**: `tools/make-font.py` renders a TrueType font into `assets/font.bin`
+  and `kernel/font_data.odin`. Edit its `SIZES`, `DEFAULT_SIZE`, `LINE_HEIGHT`
+  or `GAMMA`, or pass another `.ttf`, and run it (it needs `pip install pillow`).
+  The output is kept in the project, so a normal build doesn't need Python.
+
+### Adding a user program
+
+1. Create `programs/NAME/main.odin` with an exported `program_main`
+   (copy `programs/counter`).
+2. Add `NAME` to `PROGRAMS` in the `Makefile`.
+3. Add `program NAME` to `boot/programs.S`.
+4. Add it to `kernel/programs.odin` (the two symbols, `PROGRAM_NAMES`, and
+   `program_image`).
+
+## Credits
+
+- Font: [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), Copyright 2020
+  The JetBrains Mono Project Authors, under the SIL Open Font License 1.1.
+- Colors: the [Rosé Pine](https://rosepinetheme.com) palette.

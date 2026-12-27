@@ -1,0 +1,169 @@
+package kernel
+
+import "kernel:arch"
+import "kernel:drivers/timer"
+
+// =============================================================================
+// System calls: the door programs use to ask the kernel for something.
+//
+// A program puts the call's number in x8 and its arguments in x0..x5, then
+// runs `svc #0`. The CPU takes a synchronous exception: sync_entry
+// (boot/entry.S) saves every register into a trap frame and calls
+// sync_handler below. The arguments are read from the frame, and the result
+// is written into the frame's x0, so the program finds it in x0 after `eret`.
+//
+// The numbers are this OS's own. The register convention is Linux's, so C
+// libraries' syscall wrappers fit later.
+// =============================================================================
+
+SYS_WRITE :: 1 // write(fd, buf, len) -> bytes written
+SYS_SLEEP :: 2 // sleep(ms)           -> 0
+SYS_EXIT  :: 3 // exit(code)          -> does not return
+SYS_SBRK  :: 4 // sbrk(increment)     -> the OLD end of the heap (= start of the new bytes)
+SYS_PANIC :: 5 // panic(msg, len)     -> does not return: report msg, end the program
+
+SYS_ERROR :: ~u64(0) // -1: what a failed call returns
+
+STDOUT :: 1
+STDERR :: 2
+WRITE_MAX :: 4096 // longest write per call: the handler runs with IRQs masked
+
+// Called from sync_entry with the trap frame at `sp`. Returns the frame to
+// restore: `sp` to go back to the same task, or another task's frame (sleep
+// and exit switch away, like the timer interrupt does).
+@(export, link_name = "sync_handler")
+sync_handler :: proc "c" (sp: uintptr) -> uintptr {
+	f := (^arch.Trap_Frame)(sp)
+	esr := arch.read_esr()
+
+	from_user := f.spsr & 0b1100 == 0 // SPSR's EL bits: 0 = it came from EL0
+
+	if arch.exception_class(esr) != arch.EC_SVC {
+		// Not a system call: a crash. A user program's crash ends only that
+		// program; a crash in the kernel itself is fatal (same report as the
+		// other vector slots).
+		if from_user { return user_crashed(sp, esr) }
+		exception_handler(4, esr, arch.read_far(), f.elr)
+	}
+
+	switch f.x[8] {
+	case SYS_WRITE: f.x[0] = sys_write(f.x[0], f.x[1], f.x[2])
+	case SYS_SLEEP: return sys_sleep(sp, f.x[0])
+	case SYS_EXIT:  return sys_exit(sp, f.x[0])
+	case SYS_SBRK:  f.x[0] = sys_sbrk(f.x[0])
+	case SYS_PANIC: return sys_panic(sp, f.x[0], f.x[1])
+	case:           f.x[0] = SYS_ERROR // no such call
+	}
+	return sp
+}
+
+// Print `len` bytes at `buf` to the console (screen + serial port).
+// Plain bytes: no color markup, so a program's '#' and ']' print as-is.
+sys_write :: proc "contextless" (fd, buf, len: u64) -> u64 {
+	if fd != STDOUT && fd != STDERR { return SYS_ERROR } // no files yet
+	if len > WRITE_MAX || !user_range_ok(buf, len) { return SYS_ERROR }
+	bytes := ([^]u8)(uintptr(buf))[:len]
+	for b in bytes { putc(b) }
+	return len
+}
+
+// Sleep for at least `ms` milliseconds. Can't wait here (we're inside an
+// exception, IRQs masked): mark the task Sleeping and switch away now. The
+// timer interrupt wakes it, and it continues after its `svc` with x0 = 0.
+sys_sleep :: proc "contextless" (sp: uintptr, ms: u64) -> uintptr {
+	f := (^arch.Trap_Frame)(sp)
+	f.x[0] = 0 // the result it will see when it wakes up
+	freq := timer.frequency()
+	tasks[current].wake_at = timer.now() + (ms * freq + 999) / 1000 // round up: never early
+	tasks[current].state = .Sleeping
+	arm_timer() // the new sleeper may be due before the next tick
+	return schedule(sp, pick_next())
+}
+
+// Move the end of the caller's heap up by `increment` bytes and return where
+// it was: the new bytes start there. sbrk(0) just asks where the heap ends.
+// Grow-only: a "negative" increment arrives as a huge number and is refused
+// like any request that would run into the stack.
+sys_sbrk :: proc "contextless" (increment: u64) -> u64 {
+	t := &tasks[current]
+	if t.table == nil { return SYS_ERROR } // kernel tasks use the kernel heap instead
+	old := t.brk
+	if increment > u64(USER_HEAP_LIMIT - old) { return SYS_ERROR }
+	new_end := old + uintptr(increment)
+	if !heap_grow(t, new_end) { return SYS_ERROR } // out of pages
+	t.brk = new_end
+	return u64(old)
+}
+
+// The program found an error it can't continue from (a failed bounds check,
+// assert or panic) and says what it was. Print that like a crash report and
+// end the program. The message is the program's own text: only checked to be
+// the program's memory, and printed as plain bytes.
+PANIC_MAX :: 512
+sys_panic :: proc "contextless" (sp: uintptr, msg, len: u64) -> uintptr {
+	if current == SHELL_TASK || current == idle_slot { // kernel tasks never call this
+		f := (^arch.Trap_Frame)(sp)
+		f.x[0] = SYS_ERROR
+		return sp
+	}
+	print("\n#love[user program panicked:] ", tasks[current].name, ": ")
+	n := min(len, PANIC_MAX)
+	if user_range_ok(msg, n) {
+		for b in ([^]u8)(uintptr(msg))[:n] { putc(b) }
+	} else {
+		print("(its message was at an address it may not read)")
+	}
+	print("\n  The task was ended.\n")
+	tasks[current].state = .Done
+	return schedule(sp, pick_next())
+}
+
+// End the calling task. It's marked Done and never picked again; its stack
+// can't be freed here, because this handler is still running on it. That
+// happens when the slot is reused (task_create frees a Done task's memory).
+sys_exit :: proc "contextless" (sp: uintptr, code: u64) -> uintptr {
+	if current == SHELL_TASK || current == idle_slot { // these two must never end
+		f := (^arch.Trap_Frame)(sp)
+		f.x[0] = SYS_ERROR
+		return sp
+	}
+	tasks[current].state = .Done
+	return schedule(sp, pick_next())
+}
+
+// Is buf..buf+len memory the caller may hand to the kernel? Only if it lies
+// in the user region: the kernel itself can read anything, so without this
+// check a program could make it print kernel memory, or crash it with a bad
+// pointer.
+user_range_ok :: proc "contextless" (buf, len: u64) -> bool {
+	start := uintptr(buf)
+	end := start + uintptr(len)
+	if end < start { return false } // wrapped around: a huge len
+	// Ask the MMU, page by page, whether the PROGRAM could read this memory
+	// with its own table (which is active: we're handling its system call).
+	// The check can't disagree with what the hardware would enforce.
+	for page := start &~ (PAGE_SIZE - 1); page < end; page += PAGE_SIZE {
+		if !arch.user_can_read(page) { return false }
+	}
+	return true
+}
+
+// A user program did something the CPU refused (bad memory access, privileged
+// instruction, ...). Report it, end that task, and carry on with the others.
+user_crashed :: proc "contextless" (sp: uintptr, esr: u64) -> uintptr {
+	f := (^arch.Trap_Frame)(sp)
+	ec := arch.exception_class(esr)
+	print("\n#love[user program crashed:] ", tasks[current].name, ": ", arch.exception_class_name(ec))
+	if arch.is_abort(ec) {
+		print(" at ", uintptr(arch.read_far()), "\n  ", arch.fault_status_name(esr & 0x3f))
+	}
+	if ec == arch.EC_BRK && esr & 0xffff == 1 {
+		// `brk #1` is what Odin (and LLVM's trap) emits when a runtime check
+		// fails in code that has no way to report it, e.g. "contextless" code.
+		print("\n  an Odin runtime check failed: an index out of bounds, a failed assert, or a panic")
+	}
+	print("\n  (instruction at ", uintptr(f.elr), "). The task was ended.\n")
+
+	tasks[current].state = .Done
+	return schedule(sp, pick_next())
+}

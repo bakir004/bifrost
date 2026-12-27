@@ -1,0 +1,102 @@
+BUILD  := build
+KERNEL := $(BUILD)/kernel.elf
+
+# Flags shared by the kernel and the programs: freestanding ARM64, no OS below.
+BASEFLAGS := -target:freestanding_arm64 -build-mode:obj -no-entry-point \
+             -default-to-nil-allocator -disable-red-zone -reloc-mode:static \
+             -no-crt -o:speed
+ODINFLAGS  = $(BASEFLAGS) -define:CRASH_TEST=$(if $(CRASH_TEST),true,false) \
+             -define:USER_BASE=$(shell printf %d $(USER_BASE))
+
+# ACCEL=hvf (default): run the kernel directly on the Mac's CPU via Apple's
+#   Hypervisor framework. Fast.
+# ACCEL=tcg: QEMU translates every instruction in software. Slow, but `-d int`
+#   logging works: use `make run ACCEL=tcg` when debugging crashes.
+ACCEL ?= hvf
+ifeq ($(ACCEL),hvf)
+CPU := -accel hvf -cpu host
+else
+CPU := -accel tcg -cpu cortex-a72
+endif
+
+QEMU := qemu-system-aarch64 -name Bifrost -machine virt,gic-version=3 $(CPU) -m 128M -serial stdio -device ramfb \
+        -global virtio-mmio.force-legacy=false -device virtio-keyboard-device
+
+.PHONY: all run debug clean
+
+all: $(KERNEL)
+
+# ---- User programs ----------------------------------------------------------
+# Each program is built and linked ON ITS OWN, and all of them at the SAME
+# virtual address, USER_BASE: every program gets its own page table, so they
+# don't collide. The kernel image includes their bytes as plain data
+# (boot/programs.S); `run NAME` copies them into fresh pages from the pool.
+#
+# USER_BASE: 4 GB, the first top-level (1 GB) slot above RAM.
+# POOL_BASE: the last 16 MB of RAM, handed out as 4 KB pages.
+USER_BASE := 0x100000000
+POOL_BASE := 0x47000000
+POOL_SIZE := 0x1000000
+PROGRAMS  := hello crashme sneaky spin counter peek heap oob
+
+OBJCOPY ?= $(shell command -v llvm-objcopy || echo /opt/homebrew/opt/llvm/bin/llvm-objcopy)
+POOL_SYMS := --defsym=POOL_BASE=$(POOL_BASE) --defsym=POOL_SIZE=$(POOL_SIZE)
+
+$(BUILD)/programs/start.o: programs/std/start.S | $(BUILD)
+	mkdir -p $(BUILD)/programs
+	clang --target=aarch64-none-elf -c $< -o $@
+
+$(BUILD)/programs/%.elf: programs/%/*.odin programs/std/*.odin $(BUILD)/programs/start.o programs/program.ld
+	mkdir -p $(BUILD)/programs/$*
+	odin build programs/$* $(BASEFLAGS) -collection:programs=$(CURDIR)/programs -out:$(BUILD)/programs/$*/$*.o
+	ld.lld -T programs/program.ld --defsym=PROG_BASE=$(USER_BASE) -nostdlib --gc-sections \
+	       $(BUILD)/programs/start.o $(BUILD)/programs/$*/*.o -o $@
+
+$(BUILD)/programs/%.bin: $(BUILD)/programs/%.elf
+	$(OBJCOPY) -O binary $< $@
+
+PROGRAM_BINS := $(foreach p,$(PROGRAMS),$(BUILD)/programs/$(p).bin)
+# keep the .elf files (make would delete them as intermediates): handy for
+# disassembling a program or looking up its symbols
+.SECONDARY: $(foreach p,$(PROGRAMS),$(BUILD)/programs/$(p).elf)
+
+# ---- Kernel -----------------------------------------------------------------
+ASM_OBJS := $(BUILD)/entry.o $(BUILD)/cpu.o $(BUILD)/programs.o $(BUILD)/font.o
+
+$(BUILD)/%.o: boot/%.S | $(BUILD)
+	clang --target=aarch64-none-elf -c $< -o $@
+
+# programs.S pulls the program binaries in with .incbin
+$(BUILD)/programs.o: $(PROGRAM_BINS)
+$(BUILD)/font.o: assets/font.bin # made by tools/make-font.py
+
+# The kernel is several Odin packages (kernel/, kernel/arch, kernel/drivers/...).
+# The "kernel" collection lets them import each other as "kernel:arch" etc.
+# Odin emits one .o per package, so they go into their own folder.
+ODIN_SRC := $(shell find kernel -name '*.odin')
+
+$(BUILD)/odin/.stamp: $(ODIN_SRC) | $(BUILD)
+	rm -rf $(BUILD)/odin && mkdir -p $(BUILD)/odin
+	odin build kernel $(ODINFLAGS) -collection:kernel=$(CURDIR)/kernel -out:$(BUILD)/odin/kernel.o
+	touch $@
+
+$(KERNEL): $(ASM_OBJS) $(BUILD)/odin/.stamp linker.ld
+	ld.lld -T linker.ld $(POOL_SYMS) --orphan-handling=error -nostdlib --gc-sections $(ASM_OBJS) $(BUILD)/odin/*.o -o $@
+
+# Bring QEMU's window to the front once it appears (via AeroSpace, the window
+# manager). The helper runs in the background so QEMU keeps this terminal for
+# the serial port.
+FOCUS_QEMU := tools/focus-qemu.sh &
+
+run: $(KERNEL)
+	$(FOCUS_QEMU) $(QEMU) -kernel $(KERNEL)
+
+# Starts paused, waiting for a debugger on :1234 (see README)
+debug: $(KERNEL)
+	$(QEMU) -kernel $(KERNEL) -s -S
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+clean:
+	rm -rf $(BUILD)
