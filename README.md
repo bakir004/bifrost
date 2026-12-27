@@ -9,7 +9,7 @@ world of the gods. Bifrost is the bridge between your programs and the
 hardware: every system call crosses it, from user mode (EL0) into the kernel
 (EL1) and back.
 
-![Bifrost running in QEMU: a program using its heap, the task list, and a program ended for reading kernel memory](docs/screenshot.png)
+![Bifrost running in QEMU: the allocator test, uptime, two programs ended for breaking the rules, and the color demo](docs/screenshot.png)
 
 ## What it does
 
