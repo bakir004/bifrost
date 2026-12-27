@@ -9,7 +9,7 @@ world of the gods. Bifrost is the bridge between your programs and the
 hardware: every system call crosses it, from user mode (EL0) into the kernel
 (EL1) and back.
 
-![memory layout](memory-layout.png)
+![Bifrost running in QEMU: a program using its heap, the task list, and a program ended for reading kernel memory](docs/screenshot.png)
 
 ## What it does
 
@@ -194,6 +194,7 @@ kernel/      the kernel (Odin)
 programs/    user programs, each built and linked separately
   std/       their standard library and startup code
 assets/      font.bin, the pre-rendered font
+docs/        the pictures in this README
 tools/       make-font.py, memory-map.py, focus-qemu.sh
 linker.ld    the kernel's memory layout
 ```
@@ -201,6 +202,14 @@ linker.ld    the kernel's memory layout
 The kernel image starts at `0x40080000`. Programs live at virtual address
 `0x1_0000_0000`, each in its own page table, which shares the kernel's mappings
 (kernel-only) so the kernel can run while any program's table is active.
+
+![memory layout](docs/memory-layout.png)
+
+Left: the whole physical address space. Middle: RAM, with the kernel's
+sections, its heap, and the page pool. Right: one program's virtual memory,
+with its code, its heap growing up (via `sbrk`), a guard page, and its stack
+growing down. `python3 tools/memory-map.py` regenerates the picture from the
+current build (needs matplotlib).
 
 ### Changing the font or the colors
 

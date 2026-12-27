@@ -14,7 +14,7 @@ from matplotlib.patches import Rectangle, Polygon
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ELF = os.path.join(ROOT, "build", "kernel.elf")
-OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "memory-layout.png")
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "docs", "memory-layout.png")
 LLVM = "/opt/homebrew/opt/llvm/bin"
 
 def tool(name):
@@ -41,9 +41,14 @@ RAM_START, RAM_END = 0x4000_0000, 0x4800_0000
 pool_start, pool_end = addr("__pool_start"), addr("__pool_end")
 USER_BASE = 0x1_0000_0000          # kernel/vm.odin (from the Makefile)
 USER_STACK_TOP, USER_STACK = USER_BASE + MB, 16 * KB
-hello_bin = os.path.join(ROOT, "build", "programs", "hello.bin")
-hello_size = os.path.getsize(hello_bin) if os.path.exists(hello_bin) else 4 * KB
-code_end = USER_BASE + ((hello_size + 4095) // 4096) * 4096
+# The example program: `heap`, the one that uses its heap (programs/heap).
+prog_bin = os.path.join(ROOT, "build", "programs", "heap.bin")
+prog_size = os.path.getsize(prog_bin) if os.path.exists(prog_bin) else 16 * KB
+code_end = USER_BASE + ((prog_size + 4095) // 4096) * 4096   # heap_start(image), kernel/vm.odin
+HEAP_EXAMPLE = 48 * KB                                         # what `run heap` grows it to
+heap_end = code_end + HEAP_EXAMPLE
+stack_bottom = USER_STACK_TOP - USER_STACK
+heap_limit = stack_bottom - 4 * KB                             # USER_HEAP_LIMIT: one guard page below the stack
 
 def human(n):
     for unit, div in (("GB", GB), ("MB", MB), ("KB", KB)):
@@ -60,7 +65,7 @@ def hx(a):  # 0x4008_0000, 0x1_0000_0000: groups of 4 hex digits from the right
 # ---- colours (by who may access the memory) ---------------------------------
 K_CODE, K_DATA, K_BSS = "#3f6fc8", "#5b8ae0", "#86a9ec"
 K_STACK, K_HEAP = "#a9c1f2", "#cfdcf8"
-U_CODE, U_STACK, U_FREE = "#43a047", "#8bc34a", "#dcedc8"
+U_CODE, U_STACK, U_FREE, U_HEAP = "#43a047", "#8bc34a", "#dcedc8", "#f9a825"
 DEVICE, NORAM, UNMAPPED, LEAK, DTB = "#9e9e9e", "#e6e6e6", "#ffffff", "#e53935", "#d7ccc8"
 
 # Each block: (label, start, end, colour, weight, note, hatch)
@@ -94,17 +99,22 @@ col_ram = [
     ("kernel heap", stack_top, pool_start, K_HEAP, 3.0,
      "your allocator: other tasks' kernel stacks,\ntask names, shell strings, ...", None),
     ("page pool", pool_start, pool_end, U_FREE, 2.0,
-     "4 KB pages, handed out one by one: programs'\ncode, data and stacks, and their page tables.\n"
+     "4 KB pages, handed out one by one: programs'\ncode, data, heaps and stacks, and their page tables.\n"
      "Kernel-only in the kernel's map; a program\nreaches ITS pages only via its own table (right)", None),
 ]
 
 col_user = [
-    ("code + data", USER_BASE, code_end, U_CODE, 1.4,
-     f"copied in by load_program ({human(hello_size)} for hello)\nfrom the program's bytes; EL0 rwx", None),
-    ("unmapped gap", code_end, USER_STACK_TOP - USER_STACK, UNMAPPED, 3.0,
-     "no pages: touching it is a translation fault\n(peek does that; also catches stack overflow)", "xx"),
-    ("stack", USER_STACK_TOP - USER_STACK, USER_STACK_TOP, U_STACK, 1.4,
-     "4 pages, read/write, never executable;\ngrows down from USER_STACK_TOP", None),
+    ("code + data", USER_BASE, code_end, U_CODE, 1.3,
+     f"copied in by load_program ({human(prog_size)} for `heap`)\nfrom the program's bytes; EL0 rwx", None),
+    ("heap", code_end, heap_end, U_HEAP, 1.5,
+     "starts EMPTY at the first page after the image;\nGROWS UP: sbrk maps fresh pool pages at brk.\n"
+     "std's allocator (make/append/free) splits it\ninto blocks. (48 KB: what `run heap` uses)", None),
+    ("unmapped gap", heap_end, heap_limit, UNMAPPED, 2.2,
+     "no pages yet: room for the heap to grow into.\nTouching it is a translation fault (peek)", "xx"),
+    ("guard page", heap_limit, stack_bottom, UNMAPPED, 0.6,
+     "never mapped: sbrk stops below it\n(USER_HEAP_LIMIT); stack overflow faults here", "xx"),
+    ("stack", stack_bottom, USER_STACK_TOP, U_STACK, 1.2,
+     "4 pages, read/write, never executable;\ngrows DOWN from USER_STACK_TOP", None),
     ("unmapped", USER_STACK_TOP, 2 ** 39, UNMAPPED, 2.0,
      "devices + RAM (0-2 GB) ARE in the table,\nbut EL1 only: the kernel, reachable during\nsystem calls, out of the program's reach", "xx"),
 ]
@@ -151,10 +161,11 @@ ax.annotate("a program's pages come from the pool,\nscattered anywhere in it", x
 
 legend = [(K_CODE, "kernel code / data (EL1 only)"), (K_BSS, "kernel .bss (zeroed at boot, not in the file)"),
           (K_HEAP, "kernel heap (EL1 only)"), (U_CODE, "program code + data (EL0)"),
+          (U_HEAP, "program heap (EL0, grows via sbrk)"),
           (U_STACK, "program stack (EL0)"), (DEVICE, "device registers (EL1 only)"),
           (U_FREE, "page pool (EL1 only in the kernel map)"), (UNMAPPED, "unmapped")]
 for i, (c, t) in enumerate(legend):
-    x = 0.6 + (i % 4) * 5.3; y = 0.95 - (i // 4) * 0.45
+    x = 0.6 + (i % 5) * 4.3; y = 0.95 - (i // 5) * 0.45
     ax.add_patch(Rectangle((x, y - 0.13), 0.4, 0.28, facecolor=c, edgecolor="#333", lw=0.6))
     ax.text(x + 0.55, y, t, va="center", fontsize=9)
 ax.text(11, 13.25, "Memory layout of the kernel, from build/kernel.elf (not to scale: every block is labelled "
