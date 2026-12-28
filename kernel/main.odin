@@ -72,6 +72,7 @@ kmain :: proc "c" () {
 
 	for {
 		wait_for_key() // blocked (not running at all) until a key arrives
+		reap_tasks()   // free the memory of tasks that ended meanwhile
 		// Only touch the keyboard if its interrupt said something arrived.
 		// Clear the flag BEFORE draining: a key that arrives while we read
 		// sets it again, and the next loop round picks it up.

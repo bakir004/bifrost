@@ -17,7 +17,8 @@ Task_State :: enum {
 	Ready,    // wants the CPU
 	Running,  // has the CPU
 	Sleeping, // waiting until the counter reaches wake_at
-	Blocked,  // waiting for an event (the shell: a key)
+	Blocked,  // waiting for an event (a key, a line, a child to end)
+	Zombie,   // ended, but its parent hasn't collected the exit code yet (wait)
 	Done,     // ended; its slot can be reused
 }
 
@@ -35,7 +36,12 @@ Task :: struct {
 	table:    ^arch.Page_Table, // a user program's own address space; nil = kernel task
 	brk:        uintptr, // user programs: the end of the heap, as the program sees it (sbrk)
 	brk_mapped: uintptr, // ...and the end of the pages actually mapped (brk rounded up to a page)
+	parent:      int, // the task that spawned it and may wait for it; -1 = none
+	exit_code:   u64, // while Zombie: what it passed to exit (EXIT_KILLED if it didn't exit)
+	waiting_for: int, // while Blocked in wait: which child
 }
+
+EXIT_KILLED :: 255 // the exit code of a task that crashed, panicked or was killed
 
 MAX_TASKS  :: 8
 STACK_SIZE :: 16 * 1024
@@ -50,7 +56,7 @@ slice_left: int = TIME_SLICE
 // kmain itself becomes task 0, the shell. It needs no fake frame: the first
 // timer tick that switches away from it saves its real registers.
 tasks_init :: proc "contextless" () {
-	tasks[SHELL_TASK] = {name = "shell", color = IRIS, state = .Running}
+	tasks[SHELL_TASK] = {name = "shell", color = IRIS, state = .Running, parent = -1}
 	task_count = 1
 	current = SHELL_TASK
 }
@@ -94,24 +100,24 @@ task_create :: proc(name: string, color: u32, entry: proc "c" ()) -> int {
 	}, uintptr(rawptr(entry)))
 }
 
-// Start a user program: build its address space from `image`, then a task that
-// begins at USER_BASE at EL0, with its stack at USER_STACK_TOP. Every program
+// Start a user program: build its address space from its ELF file, then a task
+// that begins at the ELF's entry point at EL0, with its stack at USER_STACK_TOP. Every program
 // gets the same two addresses; its own page table makes them its own memory.
-task_create_user :: proc(name: string, color: u32, image: []u8) -> int {
-	table := load_program(image)
-	if table == nil { return -1 }
-	slot := task_create_with(name, color, proc "contextless" (frame: ^arch.Trap_Frame, slot: int, data: uintptr) {
-		arch.init_user_frame(frame, USER_BASE, USER_STACK_TOP)
-	}, 0, table, heap_start(image))
-	if slot < 0 { free_address_space(table) }
-	return slot
+task_create_user :: proc(name: string, color: u32, image: []u8, parent := -1) -> (slot: int, err: string) {
+	table, info, load_err := load_program(image)
+	if table == nil { return -1, load_err }
+	slot = task_create_with(name, color, proc "contextless" (frame: ^arch.Trap_Frame, slot: int, data: uintptr) {
+		arch.init_user_frame(frame, data, USER_STACK_TOP) // data = the ELF's entry point
+	}, info.entry, table, info.brk, parent)
+	if slot < 0 { free_address_space(table); return -1, "no free task slot" }
+	return slot, ""
 }
 
 // The common part: find a slot, give it a kernel stack, and let `fill` write
 // the first trap frame at the top of that stack.
 task_create_with :: proc(name: string, color: u32,
                          fill: proc "contextless" (frame: ^arch.Trap_Frame, slot: int, data: uintptr),
-                         data: uintptr, table: ^arch.Page_Table = nil, brk: uintptr = 0) -> int {
+                         data: uintptr, table: ^arch.Page_Table = nil, brk: uintptr = 0, parent := -1) -> int {
 	slot := task_free_slot()
 	if slot < 0 { return -1 }
 	stack, err := make([]u8, STACK_SIZE)
@@ -133,6 +139,7 @@ task_create_with :: proc(name: string, color: u32,
 		color = color, sp = uintptr(frame), stack = stack, state = .Done,
 		table = table, // set BEFORE the task becomes Ready: the scheduler switches to it
 		brk = brk, brk_mapped = brk, // an empty heap: it starts right after the program
+		parent = parent, waiting_for = -1,
 	}
 	intrinsics.atomic_thread_fence(.Seq_Cst)
 	tasks[slot].state = .Ready
@@ -147,12 +154,16 @@ task_create_with :: proc(name: string, color: u32,
 // can't be ended), so once it's marked .Done the scheduler never picks it
 // again, and its stack can be given back to the allocator straight away.
 task_kill :: proc(n: int) -> bool {
-	if n == SHELL_TASK || n == idle_slot || n < 0 || n >= task_count || tasks[n].state == .Done { return false }
-	tasks[n].state = .Done
+	if n == SHELL_TASK || n == idle_slot || n < 0 || n >= task_count { return false }
+	if tasks[n].state == .Done || tasks[n].state == .Zombie { return false }
+	flags := arch.irq_save()
+	task_ended(n, EXIT_KILLED)
+	arch.irq_restore(flags)
 	intrinsics.atomic_thread_fence(.Seq_Cst)
-	task_free_memory(&tasks[n])
+	// Done: nobody will ask for its exit code, free its memory now. (A Zombie
+	// keeps it until its slot is reused.)
+	if tasks[n].state == .Done { task_free_memory(&tasks[n]) }
 	if n == clock_slot { clock_slot = -1 } // the uptime clock: draw_status blanks its corner
-	foreground_ended(n)
 	draw_status()
 	return true
 }
@@ -164,11 +175,76 @@ task_free_memory :: proc(t: ^Task) {
 	t.label_len = 0
 }
 
+// Give back the memory of tasks that have ended (Done): their kernel stack,
+// pages and name. A task can't do this itself as it ends: it's still running
+// on that stack, with that page table active. The shell calls this whenever
+// it wakes up, running on its own stack with the kernel's table, so no ended
+// task is in use. IRQs masked: task_create (spawn) may reuse a slot, and must
+// not do so while its memory is half freed.
+reap_tasks :: proc() {
+	flags := arch.irq_save()
+	defer arch.irq_restore(flags)
+	for i in 1 ..< task_count {
+		if i != current && tasks[i].state == .Done { task_free_memory(&tasks[i]) }
+	}
+}
+
 // A task whose procedure returns lands here (via x30): mark it done and wait
 // for the next tick, which switches away from it for good.
 task_exit :: proc "c" () {
-	tasks[current].state = .Done
+	flags := arch.irq_save()
+	task_ended(current, 0)
+	arch.irq_restore(flags)
 	for { arch.wait_for_interrupt() }
+}
+
+// Task `n` has ended: exited, panicked, crashed or was killed. EVERY way a
+// task ends comes through here. Call with IRQs masked.
+//   - If its parent is alive, it becomes a Zombie: the slot and the exit code
+//     stay until the parent collects them with wait (and a parent already
+//     waiting for it is woken). Otherwise it's Done right away.
+//   - Its own children lose their parent: their zombies are Done (nobody
+//     will wait for them now), the living ones become orphans.
+//   - If it was the foreground program, the shell gets the prompt back.
+// Its memory isn't freed here: this may run on its own kernel stack.
+task_ended :: proc "contextless" (n: int, code: u64) {
+	t := &tasks[n]
+	t.exit_code = code
+	p := t.parent
+	if p >= 0 && tasks[p].state != .Done && tasks[p].state != .Zombie {
+		t.state = .Zombie
+		if tasks[p].state == .Blocked && tasks[p].waiting_for == n { tasks[p].state = .Ready }
+	} else {
+		t.state = .Done
+	}
+	for i in 0 ..< task_count {
+		if i == n || tasks[i].parent != n { continue }
+		tasks[i].parent = -1
+		if tasks[i].state == .Zombie { tasks[i].state = .Done }
+	}
+	foreground_ended(n)
+}
+
+// Is task `n` part of the foreground program's "job": the foreground program
+// itself, or something it spawned (or they spawned)? These may read the keyboard.
+in_foreground :: proc "contextless" (n: int) -> bool {
+	i := n
+	for _ in 0 ..< MAX_TASKS { // parent links can't loop, but never trust that blindly
+		if i < 0 { return false }
+		if i == foreground { return true }
+		i = tasks[i].parent
+	}
+	return false
+}
+
+// End task `n` and everything it spawned, children first (Ctrl+C).
+kill_job :: proc(n: int) {
+	for i in 0 ..< task_count {
+		if i != n && tasks[i].parent == n && tasks[i].state != .Done && tasks[i].state != .Zombie {
+			kill_job(i)
+		}
+	}
+	task_kill(n)
 }
 
 // Round robin: the next task after `current` that hasn't finished.

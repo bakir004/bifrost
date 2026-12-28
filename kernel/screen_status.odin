@@ -47,7 +47,7 @@ draw_status :: proc "contextless" () {
 	c = bar_text(c, " ", STATUS_DIM, STATUS_BG)
 	for i in 0 ..< task_count {
 		t := &tasks[i]
-		if t.state == .Done { continue } // ended tasks leave the bar
+		if t.state == .Done || t.state == .Zombie { continue } // ended tasks leave the bar
 		fg, bg := STATUS_DIM, STATUS_BG
 		if i == current { fg, bg = STATUS_DARK, t.color } // the running task: a block in its color
 		c = bar_text(c, " ", fg, bg)

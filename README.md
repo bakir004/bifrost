@@ -28,11 +28,17 @@ hardware: every system call crosses it, from user mode (EL0) into the kernel
     behind Odin's `make` / `new` / `free`
   - a 4 KB page allocator for the last 16 MB of RAM
   - the MMU on, with caches and per-page permissions
-- **User programs**: they run at EL0 in their **own address space** (one page
-  table each), all linked at the same virtual address. They reach the kernel
-  only through system calls: `write`, `sleep`, `exit`, `sbrk` (heap) and
-  `panic`. A program that crashes, reads kernel memory, touches unmapped memory
-  or tries a privileged instruction is ended; everything else keeps running.
+- **User programs**: ELF files, loaded segment by segment with each segment's
+  own permissions (code read + execute, constants read only, data read +
+  write), after checking every field of the file. They run at EL0 in their
+  **own address space** (one page table each), all linked at the same virtual
+  address. They reach the kernel only through system calls: `write`, `read`
+  (a typed line), `sleep`, `exit`, `sbrk` (heap), `spawn` and `wait` (start a
+  child program, collect its exit code) and `panic`. A program that crashes,
+  reads kernel memory, writes its own code or tries a privileged instruction is
+  ended; everything else keeps running.
+- **Shell jobs**: `run NAME` runs a program in the foreground (it gets the
+  keyboard, Ctrl+C ends it and its children), `run NAME &` in the background.
 - **Programs get a standard library** (`programs/std`): `std.print`,
   `std.printf("count = {}\n", n)`, a heap allocator for `make` / `append`, and
   Odin's bounds-check messages routed to the kernel.
@@ -182,6 +188,9 @@ The user programs are small demos and tests:
 | `sneaky` | tries to mask interrupts: a privileged instruction at EL0 |
 | `oob` | an index out of bounds: Odin's check, reported by the kernel |
 | `ask` | reads what you type (the `read` system call); Ctrl+C ends it |
+| `selfmod` | tries to overwrite its own code, which is mapped read + execute only |
+| `family` | spawns children (`child`, `crashme`, ...) and waits for their exit codes |
+| `child` | started by `family`: reads a line, exits with code 7 |
 
 ## How it's organized
 

@@ -3,8 +3,8 @@ package kernel
 // =============================================================================
 // User programs: built separately (programs/, see the Makefile), all linked at
 // USER_BASE, and included in the kernel image as plain data (boot/programs.S).
-// `run NAME` copies a program's bytes into fresh pages (mem_vm.odin: load_program)
-// and starts it in its own address space.
+// Each one is an ELF file: `run NAME` loads its segments into fresh pages
+// (user_elf.odin: load_program) and starts it in its own address space.
 // =============================================================================
 
 foreign {
@@ -26,9 +26,15 @@ foreign {
 	@(link_name = "prog_oob_end")       oob_end:       u8
 	@(link_name = "prog_ask_start")     ask_start:     u8
 	@(link_name = "prog_ask_end")       ask_end:       u8
+	@(link_name = "prog_selfmod_start") selfmod_start: u8
+	@(link_name = "prog_selfmod_end")   selfmod_end:   u8
+	@(link_name = "prog_child_start")   child_start:   u8
+	@(link_name = "prog_child_end")     child_end:     u8
+	@(link_name = "prog_family_start")  family_start:  u8
+	@(link_name = "prog_family_end")    family_end:    u8
 }
 
-PROGRAM_NAMES := [?]string{"hello", "crashme", "sneaky", "spin", "counter", "peek", "heap", "oob", "ask"}
+PROGRAM_NAMES := [?]string{"hello", "crashme", "sneaky", "spin", "counter", "peek", "heap", "oob", "ask", "selfmod", "child", "family"}
 
 // The bytes of program `name` (empty if there's no such program).
 program_image :: proc "contextless" (name: string) -> []u8 {
@@ -45,6 +51,9 @@ program_image :: proc "contextless" (name: string) -> []u8 {
 	case "heap":    return bytes(&heap_start_sym, &heap_end_sym)
 	case "oob":     return bytes(&oob_start,     &oob_end)
 	case "ask":     return bytes(&ask_start,     &ask_end)
+	case "selfmod": return bytes(&selfmod_start, &selfmod_end)
+	case "child":   return bytes(&child_start,   &child_end)
+	case "family":  return bytes(&family_start,  &family_end)
 	}
 	return nil
 }

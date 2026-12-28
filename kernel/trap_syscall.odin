@@ -1,5 +1,6 @@
 package kernel
 
+import "base:runtime"
 import "kernel:arch"
 import "kernel:drivers/timer"
 
@@ -22,6 +23,8 @@ SYS_EXIT  :: 3 // exit(code)          -> does not return
 SYS_SBRK  :: 4 // sbrk(increment)     -> the OLD end of the heap (= start of the new bytes)
 SYS_PANIC :: 5 // panic(msg, len)     -> does not return: report msg, end the program
 SYS_READ  :: 6 // read(fd, buf, len)  -> bytes read: one typed line, '\n' included
+SYS_SPAWN :: 7 // spawn(name, len)    -> the new task's id: start a program as our child
+SYS_WAIT  :: 8 // wait(id)            -> that child's exit code, once it has ended
 
 SYS_ERROR :: ~u64(0) // -1: what a failed call returns
 
@@ -55,6 +58,13 @@ sync_handler :: proc "c" (sp: uintptr) -> uintptr {
 	case SYS_SBRK:  f.x[0] = sys_sbrk(f.x[0])
 	case SYS_PANIC: return sys_panic(sp, f.x[0], f.x[1])
 	case SYS_READ:  return sys_read(sp, f.x[0], f.x[1], f.x[2])
+	case SYS_SPAWN:
+		// Creating a task allocates (its kernel stack, its name): that needs
+		// an Odin context, which an exception handler doesn't start with.
+		context = runtime.default_context()
+		context.allocator = custom_allocator()
+		f.x[0] = sys_spawn(f.x[0], f.x[1])
+	case SYS_WAIT:  return sys_wait(sp, f.x[0])
 	case:           f.x[0] = SYS_ERROR // no such call
 	}
 	return sp
@@ -87,8 +97,8 @@ sys_read :: proc "contextless" (sp: uintptr, fd, buf, len: u64) -> uintptr {
 		f.x[0] = SYS_ERROR
 		return sp
 	}
-	if current != foreground {
-		f.x[0] = SYS_ERROR // only the foreground program gets the keyboard
+	if !in_foreground(current) {
+		f.x[0] = SYS_ERROR // only the foreground program (and its children) get the keyboard
 		return sp
 	}
 	if input_ready { // the line is here: copy it out and return
@@ -105,6 +115,45 @@ sys_read :: proc "contextless" (sp: uintptr, fd, buf, len: u64) -> uintptr {
 	// Not yet: wait for Enter, then run this `svc` again (4 bytes = one instruction).
 	f.elr -= 4
 	tasks[current].state = .Blocked
+	return schedule(sp, pick_next())
+}
+
+// Start the program called `name` as a child of the caller. Returns its task
+// id, for wait. The name is copied out of the program's memory first: the
+// kernel never keeps pointers into a program.
+NAME_MAX :: 32
+sys_spawn :: proc(name, len: u64) -> u64 {
+	if tasks[current].table == nil || len == 0 || len > NAME_MAX || !user_range_ok(name, len) { return SYS_ERROR }
+	buf: [NAME_MAX]u8
+	n := copy(buf[:], ([^]u8)(uintptr(name))[:len])
+	image := program_image(string(buf[:n]))
+	if image == nil { return SYS_ERROR }
+	slot, _ := task_create_user(string(buf[:n]), FOAM, image, parent = current)
+	if slot < 0 { return SYS_ERROR }
+	draw_status()
+	return u64(slot)
+}
+
+// Wait until child `id` ends, and return its exit code. Its slot is then
+// free (it was a Zombie only so this call could read the code). Not a child
+// of ours, or already collected: an error. Still running: block, and run
+// this `svc` again when it ends (task_ended wakes us), like read does.
+sys_wait :: proc "contextless" (sp: uintptr, id: u64) -> uintptr {
+	f := (^arch.Trap_Frame)(sp)
+	n := int(id)
+	if id >= u64(task_count) || tasks[n].parent != current || tasks[n].state == .Done {
+		f.x[0] = SYS_ERROR
+		return sp
+	}
+	if tasks[n].state == .Zombie {
+		f.x[0] = tasks[n].exit_code
+		tasks[n].state = .Done // collected: the slot can be reused
+		tasks[n].parent = -1
+		return sp
+	}
+	tasks[current].waiting_for = n
+	tasks[current].state = .Blocked
+	f.elr -= 4
 	return schedule(sp, pick_next())
 }
 
@@ -155,12 +204,12 @@ sys_panic :: proc "contextless" (sp: uintptr, msg, len: u64) -> uintptr {
 		print("(its message was at an address it may not read)")
 	}
 	print("\n  The task was ended.\n")
-	tasks[current].state = .Done
-	foreground_ended(current)
+	task_ended(current, EXIT_KILLED)
 	return schedule(sp, pick_next())
 }
 
-// End the calling task. It's marked Done and never picked again; its stack
+// End the calling task with exit code `code` (task_ended: a Zombie until its
+// parent waits, if it has one). It's never picked again; its stack
 // can't be freed here, because this handler is still running on it. That
 // happens when the slot is reused (task_create frees a Done task's memory).
 sys_exit :: proc "contextless" (sp: uintptr, code: u64) -> uintptr {
@@ -169,8 +218,7 @@ sys_exit :: proc "contextless" (sp: uintptr, code: u64) -> uintptr {
 		f.x[0] = SYS_ERROR
 		return sp
 	}
-	tasks[current].state = .Done
-	foreground_ended(current)
+	task_ended(current, code)
 	return schedule(sp, pick_next())
 }
 
@@ -208,7 +256,6 @@ user_crashed :: proc "contextless" (sp: uintptr, esr: u64) -> uintptr {
 	}
 	print("\n  (instruction at ", uintptr(f.elr), "). The task was ended.\n")
 
-	tasks[current].state = .Done
-	foreground_ended(current)
+	task_ended(current, EXIT_KILLED)
 	return schedule(sp, pick_next())
 }

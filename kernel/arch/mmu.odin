@@ -22,6 +22,7 @@ ATTR_DEVICE :: 0 << 2    // memory type 0 in MAIR_EL1: device
 ATTR_NORMAL :: 1 << 2    // memory type 1 in MAIR_EL1: normal, cached
 AP_EL1      :: 0b00 << 6 // access: kernel read/write, user programs nothing
 AP_EL0      :: 0b01 << 6 // access: kernel AND user programs read/write
+AP_EL0_RO   :: 0b11 << 6 // access: kernel AND user programs read only
 SH_INNER    :: 3 << 8    // shareable between CPU cores
 AF          :: 1 << 10   // "accessed" flag: must be set, or the first access faults
 PXN         :: 1 << 53   // the kernel may not run code from here

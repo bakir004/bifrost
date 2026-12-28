@@ -17,7 +17,9 @@ import "kernel:arch"
 //     entry 4  USER_BASE   -> level 2 -> level 3 -> the program's 4 KB pages
 //
 //   its own virtual memory:
-//     USER_BASE                  code, constants, globals (copied from the image)
+//     USER_BASE                  code (R X), constants (R), globals (R W): the
+//                                ELF's segments (user_elf.odin), page-aligned
+//     ...                        the heap, from the end of the last segment
 //     ... unmapped gap ...       touching it faults (also catches stack overflow)
 //     USER_STACK_TOP - 16 KB     the stack, growing down
 //     USER_STACK_TOP
@@ -27,15 +29,10 @@ USER_BASE        :: #config(USER_BASE, 0x1_0000_0000) // from the Makefile: prog
 USER_STACK_TOP   :: USER_BASE + 1 * arch.MB
 USER_STACK_PAGES :: 4
 USER_STACK_BOTTOM :: USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE
-// The heap grows up from the end of the program's image; it must stop one
+// The heap grows up from the end of the program's last segment; it must stop one
 // page short of the stack, so the two never touch (that page stays unmapped:
 // a stack overflow hits it and faults instead of overwriting heap data).
 USER_HEAP_LIMIT  :: USER_STACK_BOTTOM - PAGE_SIZE
-
-// Where a program's heap starts: the first page after its image.
-heap_start :: proc "contextless" (image: []u8) -> uintptr {
-	return USER_BASE + (uintptr(len(image)) + PAGE_SIZE - 1) &~ (PAGE_SIZE - 1)
-}
 
 // Grow the current program's heap so it reaches `new_end`: map fresh pages
 // from `t.brk_mapped` (the end of what's mapped already) up to there.
@@ -85,41 +82,6 @@ next_table :: proc "contextless" (t: ^arch.Page_Table, i: uintptr) -> (^arch.Pag
 		t.entries[i] = u64(p) | arch.TABLE
 	}
 	return (^arch.Page_Table)(uintptr(t.entries[i] & arch.ADDR_MASK)), true
-}
-
-// Build the address space for a program: copy its bytes into fresh pages at
-// USER_BASE, and give it a stack. Returns nil if memory ran out (nothing leaks:
-// whatever was already taken is given back).
-load_program :: proc(image: []u8) -> ^arch.Page_Table {
-	if heap_start(image) > USER_HEAP_LIMIT { return nil } // must leave a gap below the stack
-
-	table := new_address_space()
-	if table == nil { return nil }
-
-	// Code and data. Still one blob (a .bin doesn't say where code ends), so
-	// these pages are EL0 read/write/execute; the kernel may not run them (PXN).
-	for off := 0; off < len(image); off += PAGE_SIZE {
-		page := page_alloc()
-		if page == 0 || !map_page(table, USER_BASE + uintptr(off), page, arch.AP_EL0 | arch.PXN) {
-			if page != 0 { page_free(page) }
-			free_address_space(table)
-			return nil
-		}
-		n := copy(([^]u8)(rawptr(page))[:PAGE_SIZE], image[off:])
-		arch.sync_code(page, n) // the CPU will FETCH instructions from these bytes
-	}
-
-	// The stack: read/write, never executable.
-	for i in 1 ..= USER_STACK_PAGES {
-		page := page_alloc()
-		va := USER_STACK_TOP - uintptr(i * PAGE_SIZE)
-		if page == 0 || !map_page(table, va, page, arch.AP_EL0 | arch.PXN | arch.UXN) {
-			if page != 0 { page_free(page) }
-			free_address_space(table)
-			return nil
-		}
-	}
-	return table
 }
 
 // Give back every page of an address space: the program's pages, the tables

@@ -36,14 +36,17 @@ foreground_key :: proc(c: u8) {
 	switch c {
 	case CTRL_C:
 		print("#love[^C]\n")
-		task_kill(foreground) // foreground_ended prints the prompt
+		kill_job(foreground) // it and what it spawned; foreground_ended prints the prompt
 	case '\n':
 		putc('\n')
 		input_line[input_len] = '\n' // there's always room: see the LINE_MAX - 1 below
 		input_len += 1
 		input_ready = true
-		// Waiting in read(): wake it. Otherwise the line waits for its next read.
-		if tasks[foreground].state == .Blocked { tasks[foreground].state = .Ready }
+		// Wake whoever in the foreground job waits in read(). (Waking a task
+		// blocked in wait is harmless: it re-runs its wait and blocks again.)
+		for i in 0 ..< task_count {
+			if tasks[i].state == .Blocked && i != SHELL_TASK && in_foreground(i) { tasks[i].state = .Ready }
+		}
 	case '\b':
 		if input_len > 0 { input_len -= 1; putc('\b') }
 	case ' ' ..= '~':
@@ -56,7 +59,7 @@ foreground_key :: proc(c: u8) {
 }
 
 STATE_NAMES := [Task_State]string{
-	.Ready = "ready   ", .Running = "running ", .Sleeping = "sleeping", .Blocked = "blocked ", .Done = "done    ",
+	.Ready = "ready   ", .Running = "running ", .Sleeping = "sleeping", .Blocked = "blocked ", .Zombie = "zombie  ", .Done = "done    ",
 }
 
 shell_start :: proc() {
@@ -120,6 +123,7 @@ run_command :: proc(input: string) {
 		print("  #gold[run] NAME  start a user program (#gold[programs] lists them); Ctrl+C ends it\n")
 		print("  #gold[run] NAME &  ...in the background: the prompt comes back at once\n")
 		print("  #gold[programs]  list the user programs\n")
+		print("  #gold[elf] NAME  show a program's ELF segments: what the loader maps\n")
 		print("  #gold[kill] N    end task N (see tasks for the numbers; #gold[end] N works too)\n")
 		print("  #gold[demo]      font and color test\n")
 		print("  #gold[sleep] MS  put the shell to sleep and measure how long it really slept\n")
@@ -165,6 +169,7 @@ run_command :: proc(input: string) {
 			t := tasks[i]
 			if t.state == .Done { continue }
 			print("  ", i, "  ", t.name)
+			if t.parent >= 0 { print(" (child of ", t.parent, ")") }
 			print("  state ", STATE_NAMES[t.state])
 			print("  switched to ", t.switches, "x")
 			print("  cpu ", t.run_ticks * 1000 / TICK_HZ, " ms")
@@ -194,6 +199,25 @@ run_command :: proc(input: string) {
 		}
 		print("  each one runs at ", uintptr(USER_BASE), ", in its own address space\n")
 
+	case "elf":
+		if len(words) < 2 { print("  usage: elf NAME\n"); break }
+		image := program_image(words[1])
+		if image == nil { print("  no program called "); print(words[1]); print("\n"); break }
+		info, err := elf_check(image)
+		if err != "" { print("  #love[rejected:] ", err, "\n"); break }
+		print("  entry ", info.entry, "   heap starts at ", info.brk, "\n")
+		for s in info.segments {
+			if s.type != PT_LOAD { continue }
+			perms := [3]u8{'-', '-', '-'}
+			if s.flags & PF_R != 0 { perms[0] = 'r' }
+			if s.flags & PF_W != 0 { perms[1] = 'w' }
+			if s.flags & PF_X != 0 { perms[2] = 'x' }
+			print("  #gold[", string(perms[:]), "]  ", uintptr(s.vaddr), "  ", s.memsz, " bytes in memory, ",
+			      s.filesz, " from the file")
+			if s.memsz > s.filesz { print(" (+", s.memsz - s.filesz, " zeroed: .bss)") }
+			print("\n")
+		}
+
 	case "run":
 		if len(words) < 2 { print("  usage: run NAME   (#gold[programs] lists them)\n"); break }
 		image := program_image(words[1])
@@ -203,14 +227,14 @@ run_command :: proc(input: string) {
 		// IRQs masked from creating it to recording it as the foreground: it
 		// can't run, and so can't end, before `foreground` names it.
 		flags := arch.irq_save()
-		slot := task_create_user(words[1], ROSE, image)
+		slot, err := task_create_user(words[1], ROSE, image)
 		if slot >= 0 && !background {
 			foreground = slot
 			input_len, input_ready = 0, false
 			started_foreground = true
 		}
 		arch.irq_restore(flags)
-		if slot < 0 { print("  can't: no free task slot, or out of pages\n") }
+		if slot < 0 { print("  can't start it: ", err, "\n") }
 
 	case "kill", "end":
 		if len(words) < 2 { print("  usage: kill N   (N from the tasks command)\n"); break }

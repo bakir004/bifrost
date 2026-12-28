@@ -16,6 +16,8 @@ SYS_EXIT  :: 3
 SYS_SBRK  :: 4
 SYS_PANIC :: 5
 SYS_READ  :: 6
+SYS_SPAWN :: 7
+SYS_WAIT  :: 8
 
 STDIN  :: 0
 STDOUT :: 1
@@ -48,6 +50,21 @@ read_line :: proc "contextless" (buf: []u8) -> string {
 	if n <= 0 { return "" }
 	if buf[n - 1] == '\n' { n -= 1 }
 	return string(buf[:n])
+}
+
+// Start the program called `name` (as `run` would) as this program's child.
+// Returns its task id, for wait, or -1 if there's no such program or no room.
+spawn :: proc "contextless" (name: string) -> int {
+	r := syscall(SYS_SPAWN, u64(uintptr(raw_data(name))), u64(len(name)), 0)
+	return -1 if r == ERROR else int(r)
+}
+
+// Wait until child `id` has ended and return its exit code (255 if it
+// crashed, panicked or was killed). ok = false if `id` isn't a child of ours
+// or was already waited for.
+wait :: proc "contextless" (id: int) -> (code: u64, ok: bool) {
+	r := syscall(SYS_WAIT, u64(id), 0, 0)
+	return r, r != ERROR
 }
 
 sleep :: proc "contextless" (ms: u64) { syscall(SYS_SLEEP, ms, 0, 0) }

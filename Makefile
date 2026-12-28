@@ -37,7 +37,7 @@ all: $(KERNEL)
 USER_BASE := 0x100000000
 POOL_BASE := 0x47000000
 POOL_SIZE := 0x1000000
-PROGRAMS  := hello crashme sneaky spin counter peek heap oob ask
+PROGRAMS  := hello crashme sneaky spin counter peek heap oob ask selfmod child family
 
 OBJCOPY ?= $(shell command -v llvm-objcopy || echo /opt/homebrew/opt/llvm/bin/llvm-objcopy)
 POOL_SYMS := --defsym=POOL_BASE=$(POOL_BASE) --defsym=POOL_SIZE=$(POOL_SIZE)
@@ -50,14 +50,16 @@ $(BUILD)/programs/%.elf: programs/%/*.odin programs/std/*.odin $(BUILD)/programs
 	mkdir -p $(BUILD)/programs/$*
 	odin build programs/$* $(BASEFLAGS) -collection:programs=$(CURDIR)/programs -out:$(BUILD)/programs/$*/$*.o
 	ld.lld -T programs/program.ld --defsym=PROG_BASE=$(USER_BASE) -nostdlib --gc-sections \
+	       -z max-page-size=4096 --orphan-handling=error \
 	       $(BUILD)/programs/start.o $(BUILD)/programs/$*/*.o -o $@
 
-$(BUILD)/programs/%.bin: $(BUILD)/programs/%.elf
-	$(OBJCOPY) -O binary $< $@
+# What the kernel embeds: the ELF without its symbols and debug info (the
+# loader only reads the headers and segments). The full .elf stays in build/
+# for disassembling a program or looking up its symbols.
+$(BUILD)/programs/%.img: $(BUILD)/programs/%.elf
+	$(OBJCOPY) --strip-all $< $@
 
-PROGRAM_BINS := $(foreach p,$(PROGRAMS),$(BUILD)/programs/$(p).bin)
-# keep the .elf files (make would delete them as intermediates): handy for
-# disassembling a program or looking up its symbols
+PROGRAM_BINS := $(foreach p,$(PROGRAMS),$(BUILD)/programs/$(p).img)
 .SECONDARY: $(foreach p,$(PROGRAMS),$(BUILD)/programs/$(p).elf)
 
 # ---- Kernel -----------------------------------------------------------------
