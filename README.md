@@ -34,11 +34,17 @@ hardware: every system call crosses it, from user mode (EL0) into the kernel
   **own address space** (one page table each), all linked at the same virtual
   address. They reach the kernel only through system calls: `write`, `read`
   (a typed line), `sleep`, `exit`, `sbrk` (heap), `spawn` and `wait` (start a
-  child program, collect its exit code) and `panic`. A program that crashes,
+  child program, collect its exit code), `kill`, `time`, `poweroff`, `debug`
+  (a kernel diagnostic) and `panic`. A program that crashes,
   reads kernel memory, writes its own code or tries a privileged instruction is
   ended; everything else keeps running.
-- **Shell jobs**: `run NAME` runs a program in the foreground (it gets the
-  keyboard, Ctrl+C ends it and its children), `run NAME &` in the background.
+- **A shell in user space**: `sh` is an ordinary program, with no more rights
+  than any other. It reads lines with `read` and runs programs with `spawn` and
+  `wait`. The kernel keeps only the terminal part (a *tty*): line editing and
+  echo, which programs get the keyboard, and Ctrl+C. It starts `sh` at boot and
+  starts a new one if it ever ends, like Unix's `init`.
+- **Jobs**: `NAME` runs a program in the foreground (it gets the keyboard,
+  Ctrl+C ends it and its children), `NAME &` in the background.
 - **Programs get a standard library** (`programs/std`): `std.print`,
   `std.printf("count = {}\n", n)`, a heap allocator for `make` / `append`, and
   Odin's bounds-check messages routed to the kernel.
@@ -166,14 +172,20 @@ needed: the font and the programs are inside the kernel image.
 ```
 bf> help                 the list of commands
 bf> programs             the user programs
-bf> run ask              start one in the foreground: it gets your typing, Ctrl+C ends it
-bf> run counter &        start one in the background: the prompt comes back at once
+bf> ask                  run one in the foreground: it gets your typing, Ctrl+C ends it
+bf> counter &            run one in the background: the prompt comes back at once
 bf> tasks                what's running
-bf> kill 3               end task 3
+bf> kill 4               end task 4
 bf> mem                  the kernel heap's free list and free pages
-bf> spawn                another clock task
+bf> spawn                another clock task (a kernel task)
 bf> echo #gold[hi]       print with color markup
+bf> exit                 end the shell: the kernel starts a new one
 ```
+
+The shell (`programs/sh`) is a user program. Its own commands are built in;
+`tasks`, `mem`, `memtest`, `uptime`, `programs`, `elf`, `spawn`, `bench` and
+`demo` look inside the kernel, so the shell passes them on with the `debug`
+system call and the kernel prints the answer (`kernel/debug.odin`).
 
 The user programs are small demos and tests:
 
@@ -191,6 +203,7 @@ The user programs are small demos and tests:
 | `selfmod` | tries to overwrite its own code, which is mapped read + execute only |
 | `family` | spawns children (`child`, `crashme`, ...) and waits for their exit codes |
 | `child` | started by `family`: reads a line, exits with code 7 |
+| `sh` | the shell itself |
 
 ## How it's organized
 
@@ -205,8 +218,9 @@ kernel/      the kernel (Odin)
   screen_*   drawing, the text console, font, theme, status bar, print
   task_*     the scheduler and sleeping
   trap_*     what the exception vectors call: interrupts, system calls, crashes
-  user_*     the built-in user programs
-  shell*     the shell and its key handling
+  user_*     the built-in user programs and the ELF loader
+  tty*       the terminal: line editing, the foreground job, Ctrl+C, keymap
+  debug.odin the kernel diagnostics the shell asks for
   main.odin  kmain: the boot sequence
 programs/    user programs, each built and linked separately
   std/       their standard library and startup code

@@ -12,7 +12,7 @@ import "kernel:drivers/uart"
 // =============================================================================
 // The kernel's layers (each may only use the ones below it):
 //
-//   kernel/              core: scheduling, time, memory, console, shell
+//   kernel/              core: scheduling, time, memory, console, tty
 //   kernel/drivers/...   how to operate each device (spec.odin = its contract)
 //   kernel/arch/         the ARM64 CPU: system registers, traps, MMU
 //   kernel/board/        facts about QEMU's 'virt' machine: addresses, IRQs
@@ -57,7 +57,7 @@ kmain :: proc "c" () {
 		print("no keyboard (run with -device virtio-keyboard-device)\n")
 	}
 
-	tasks_init()                                   // kmain becomes task 0: the shell
+	tasks_init()                                   // kmain becomes task 0: the console
 	clock_slot = task_create("clock", GOLD, clock_task)
 	idle_slot  = task_create("idle", MUTED, idle_task)
 
@@ -68,11 +68,19 @@ kmain :: proc "c" () {
 	arch.enable_irqs()
 
 	draw_status()
-	shell_start()
+	print("Welcome to #iris[Bifrost], the bridge between your programs and the hardware.\n")
+	print("Type #gold[help] for a list of commands.\n")
+	shells_started := 0
 
 	for {
 		wait_for_key() // blocked (not running at all) until a key arrives
 		reap_tasks()   // free the memory of tasks that ended meanwhile
+		if need_shell {   // at boot, and whenever sh has ended
+			hang_up_old_job() // end what the old shell ran in the foreground (tty.odin)
+			if shells_started > 0 { print("#muted[(the shell ended: starting a new one)]\n") }
+			shells_started += 1
+			start_shell()
+		}
 		// Only touch the keyboard if its interrupt said something arrived.
 		// Clear the flag BEFORE draining: a key that arrives while we read
 		// sets it again, and the next loop round picks it up.
@@ -89,7 +97,7 @@ kmain :: proc "c" () {
 				case shift && c == KEY_DOWN_CH:     screen_scroll(-1)
 				case c == KEY_PGUP_CH:              screen_scroll(+text_rows() / 2)
 				case c == KEY_PGDN_CH:              screen_scroll(-text_rows() / 2)
-				case:                               shell_key(c)
+				case:                               tty_key(c)
 				}
 			}
 		}

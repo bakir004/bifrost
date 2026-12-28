@@ -67,12 +67,12 @@ on_timer :: proc "contextless" (sp: uintptr) -> uintptr {
 on_keyboard :: proc "contextless" (sp: uintptr) -> uintptr {
 	keyboard.ack_interrupt()
 	key_pending = true
-	// The shell was blocked waiting for a key: it can run again.
-	if tasks[SHELL_TASK].state == .Blocked { tasks[SHELL_TASK].state = .Ready }
+	// The console task was blocked waiting for a key: it can run again.
+	if tasks[CONSOLE_TASK].state == .Blocked { tasks[CONSOLE_TASK].state = .Ready }
 	// And run it right away rather than at the end of someone else's turn.
-	// (Only if it's Ready: a shell inside `sleep` must keep sleeping.)
-	if current != SHELL_TASK && tasks[SHELL_TASK].state == .Ready {
-		return schedule(sp, SHELL_TASK)
+	// (Only if it's Ready.)
+	if current != CONSOLE_TASK && tasks[CONSOLE_TASK].state == .Ready {
+		return schedule(sp, CONSOLE_TASK)
 	}
 	return sp
 }

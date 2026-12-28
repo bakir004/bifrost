@@ -1,6 +1,5 @@
 package kernel
 
-import "base:runtime"
 import "kernel:arch"
 import "kernel:drivers/timer"
 
@@ -23,13 +22,20 @@ SYS_EXIT  :: 3 // exit(code)          -> does not return
 SYS_SBRK  :: 4 // sbrk(increment)     -> the OLD end of the heap (= start of the new bytes)
 SYS_PANIC :: 5 // panic(msg, len)     -> does not return: report msg, end the program
 SYS_READ  :: 6 // read(fd, buf, len)  -> bytes read: one typed line, '\n' included
-SYS_SPAWN :: 7 // spawn(name, len)    -> the new task's id: start a program as our child
+SYS_SPAWN :: 7 // spawn(name, len, flags) -> the new task's id: start a program as our child
 SYS_WAIT  :: 8 // wait(id)            -> that child's exit code, once it has ended
+SYS_KILL  :: 9 // kill(id)            -> 0: end another task
+SYS_TIME  :: 10 // time()             -> microseconds since power-on
+SYS_POWEROFF :: 11 // poweroff()      -> does not return: turn the machine off
+SYS_DEBUG :: 12 // debug(cmd, len)    -> 0: run a kernel diagnostic (debug.odin), it prints the answer
+
+SPAWN_DETACHED :: 1 // spawn flag: no parent (nobody waits for it), not in the foreground job
 
 SYS_ERROR :: ~u64(0) // -1: what a failed call returns
 
 STDIN  :: 0
 STDOUT :: 1
+STDOUT_STYLED :: 3 // like STDOUT, but color markup (#gold[...]) is drawn: for the shell's prompt and help
 STDERR :: 2
 WRITE_MAX :: 4096 // longest write per call: the handler runs with IRQs masked
 
@@ -58,13 +64,23 @@ sync_handler :: proc "c" (sp: uintptr) -> uintptr {
 	case SYS_SBRK:  f.x[0] = sys_sbrk(f.x[0])
 	case SYS_PANIC: return sys_panic(sp, f.x[0], f.x[1])
 	case SYS_READ:  return sys_read(sp, f.x[0], f.x[1], f.x[2])
-	case SYS_SPAWN:
-		// Creating a task allocates (its kernel stack, its name): that needs
-		// an Odin context, which an exception handler doesn't start with.
-		context = runtime.default_context()
-		context.allocator = custom_allocator()
-		f.x[0] = sys_spawn(f.x[0], f.x[1])
 	case SYS_WAIT:  return sys_wait(sp, f.x[0])
+	case SYS_TIME:  f.x[0] = timer.micros()
+	case SYS_POWEROFF:
+		print("  powering off. bye!\n")
+		arch.power_off()
+	// These allocate or free (task stacks, names, the diagnostics' word
+	// lists): that needs an Odin context, which an exception handler
+	// doesn't start with.
+	case SYS_SPAWN:
+		context = kernel_context()
+		f.x[0] = sys_spawn(f.x[0], f.x[1], f.x[2])
+	case SYS_KILL:
+		context = kernel_context()
+		f.x[0] = sys_kill(f.x[0])
+	case SYS_DEBUG:
+		context = kernel_context()
+		f.x[0] = sys_debug(f.x[0], f.x[1])
 	case:           f.x[0] = SYS_ERROR // no such call
 	}
 	return sp
@@ -73,21 +89,25 @@ sync_handler :: proc "c" (sp: uintptr) -> uintptr {
 // Print `len` bytes at `buf` to the console (screen + serial port).
 // Plain bytes: no color markup, so a program's '#' and ']' print as-is.
 sys_write :: proc "contextless" (fd, buf, len: u64) -> u64 {
-	if fd != STDOUT && fd != STDERR { return SYS_ERROR } // no files yet
+	if fd != STDOUT && fd != STDERR && fd != STDOUT_STYLED { return SYS_ERROR } // no files yet
 	if len > WRITE_MAX || !user_range_ok(buf, len) { return SYS_ERROR }
 	bytes := ([^]u8)(uintptr(buf))[:len]
-	for b in bytes { putc(b) }
+	if fd == STDOUT_STYLED {
+		print(string(bytes)) // the kernel's print draws the markup
+	} else {
+		for b in bytes { putc(b) }
+	}
 	return len
 }
 
 // Read one line the user types into `buf` (at most `len` bytes, the '\n'
 // included). Returns how many bytes were stored.
 //
-// Only the foreground program may read (shell.odin). No line yet: it blocks;
-// the shell collects what's typed and echoes it, and Enter makes it Ready.
+// Only the foreground job may read (tty.odin). No line yet: it blocks; the
+// console task collects what's typed and echoes it, and Enter makes it Ready.
 //
-// The kernel can't copy the line into the program's buffer from the shell:
-// the shell runs with the kernel's page table, where the program's addresses
+// The kernel can't copy the line into the program's buffer from the console
+// task: that runs with the kernel's page table, where the program's addresses
 // mean nothing. So it uses a trick: it moves the program's return address back
 // one instruction, to its `svc`. When it runs again, it makes the SAME call
 // again, now in its own address space, and this time the line is waiting.
@@ -122,16 +142,34 @@ sys_read :: proc "contextless" (sp: uintptr, fd, buf, len: u64) -> uintptr {
 // id, for wait. The name is copied out of the program's memory first: the
 // kernel never keeps pointers into a program.
 NAME_MAX :: 32
-sys_spawn :: proc(name, len: u64) -> u64 {
+sys_spawn :: proc(name, len, flags: u64) -> u64 {
 	if tasks[current].table == nil || len == 0 || len > NAME_MAX || !user_range_ok(name, len) { return SYS_ERROR }
 	buf: [NAME_MAX]u8
 	n := copy(buf[:], ([^]u8)(uintptr(name))[:len])
 	image := program_image(string(buf[:n]))
 	if image == nil { return SYS_ERROR }
-	slot, _ := task_create_user(string(buf[:n]), FOAM, image, parent = current)
+	parent := -1 if flags & SPAWN_DETACHED != 0 else current
+	slot, _ := task_create_user(string(buf[:n]), FOAM, image, parent = parent)
 	if slot < 0 { return SYS_ERROR }
 	draw_status()
 	return u64(slot)
+}
+
+// End task `id` (any task but the console, idle, and the caller itself: a
+// program ends itself with exit). It's ended like Ctrl+C would end it.
+sys_kill :: proc(id: u64) -> u64 {
+	if id >= u64(task_count) || int(id) == current { return SYS_ERROR }
+	return 0 if task_kill(int(id)) else SYS_ERROR
+}
+
+// Run kernel diagnostic `cmd` ("mem", "tasks", "elf ask", ...: debug.odin).
+// It prints its own answer. The command is copied out of the program first.
+DEBUG_MAX :: 128
+sys_debug :: proc(cmd, len: u64) -> u64 {
+	if len > DEBUG_MAX || !user_range_ok(cmd, len) { return SYS_ERROR }
+	buf: [DEBUG_MAX]u8
+	n := copy(buf[:], ([^]u8)(uintptr(cmd))[:len])
+	return 0 if debug_command(string(buf[:n])) else SYS_ERROR
 }
 
 // Wait until child `id` ends, and return its exit code. Its slot is then
@@ -191,7 +229,7 @@ sys_sbrk :: proc "contextless" (increment: u64) -> u64 {
 // the program's memory, and printed as plain bytes.
 PANIC_MAX :: 512
 sys_panic :: proc "contextless" (sp: uintptr, msg, len: u64) -> uintptr {
-	if current == SHELL_TASK || current == idle_slot { // kernel tasks never call this
+	if current == CONSOLE_TASK || current == idle_slot { // kernel tasks never call this
 		f := (^arch.Trap_Frame)(sp)
 		f.x[0] = SYS_ERROR
 		return sp
@@ -213,7 +251,7 @@ sys_panic :: proc "contextless" (sp: uintptr, msg, len: u64) -> uintptr {
 // can't be freed here, because this handler is still running on it. That
 // happens when the slot is reused (task_create frees a Done task's memory).
 sys_exit :: proc "contextless" (sp: uintptr, code: u64) -> uintptr {
-	if current == SHELL_TASK || current == idle_slot { // these two must never end
+	if current == CONSOLE_TASK || current == idle_slot { // these two must never end
 		f := (^arch.Trap_Frame)(sp)
 		f.x[0] = SYS_ERROR
 		return sp

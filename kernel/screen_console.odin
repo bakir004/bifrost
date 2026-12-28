@@ -118,6 +118,7 @@ screen_putc :: proc "contextless" (ch: u8, color := FG) {
 		return
 	}
 	if ch == '\r' { return }
+	if ch == '\f' { screen_clear(); return } // form feed: clear the screen (the shell's `clear`)
 
 	// Full buffer: forget the oldest half. Indexes into it move down too.
 	if text_len == len(text) {

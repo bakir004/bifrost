@@ -37,7 +37,7 @@ all: $(KERNEL)
 USER_BASE := 0x100000000
 POOL_BASE := 0x47000000
 POOL_SIZE := 0x1000000
-PROGRAMS  := hello crashme sneaky spin counter peek heap oob ask selfmod child family
+PROGRAMS  := hello crashme sneaky spin counter peek heap oob ask selfmod child family sh
 
 OBJCOPY ?= $(shell command -v llvm-objcopy || echo /opt/homebrew/opt/llvm/bin/llvm-objcopy)
 POOL_SYMS := --defsym=POOL_BASE=$(POOL_BASE) --defsym=POOL_SIZE=$(POOL_SIZE)

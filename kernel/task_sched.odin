@@ -26,7 +26,7 @@ Task :: struct {
 	name:     string,
 	color:    u32,
 	sp:       uintptr, // its trap frame, while it's paused
-	stack:    []u8,    // empty for the shell: it uses the boot stack
+	stack:    []u8,    // empty for the console task: it uses the boot stack
 	state:    Task_State,
 	switches: int,     // how many times it was switched to
 	run_ticks: u64,    // timer ticks during which it had the CPU (its CPU time)
@@ -39,6 +39,7 @@ Task :: struct {
 	parent:      int, // the task that spawned it and may wait for it; -1 = none
 	exit_code:   u64, // while Zombie: what it passed to exit (EXIT_KILLED if it didn't exit)
 	waiting_for: int, // while Blocked in wait: which child
+	hung_up:     bool, // its shell ended while it ran in the foreground: the console ends it (tty.odin)
 }
 
 EXIT_KILLED :: 255 // the exit code of a task that crashed, panicked or was killed
@@ -46,19 +47,20 @@ EXIT_KILLED :: 255 // the exit code of a task that crashed, panicked or was kill
 MAX_TASKS  :: 8
 STACK_SIZE :: 16 * 1024
 TIME_SLICE :: 5 // ticks a task may run before the next one's turn (5 = 50 ms)
-SHELL_TASK :: 0
+CONSOLE_TASK :: 0
 
 tasks:      [MAX_TASKS]Task
 task_count: int
 current:    int             // index of the running task
 slice_left: int = TIME_SLICE
 
-// kmain itself becomes task 0, the shell. It needs no fake frame: the first
+// kmain itself becomes task 0, the console: it handles the keyboard and keeps
+// a shell running (tty.odin). It needs no fake frame: the first
 // timer tick that switches away from it saves its real registers.
 tasks_init :: proc "contextless" () {
-	tasks[SHELL_TASK] = {name = "shell", color = IRIS, state = .Running, parent = -1}
+	tasks[CONSOLE_TASK] = {name = "console", color = MUTED, state = .Running, parent = -1}
 	task_count = 1
-	current = SHELL_TASK
+	current = CONSOLE_TASK
 }
 
 // ---- Idle: runs only when no other task is Ready. It just halts the CPU
@@ -69,14 +71,14 @@ idle_task :: proc "c" () {
 	for { arch.wait_for_interrupt() }
 }
 
-// The shell: block until a key arrives (keyboard_irq sets key_pending and
-// makes the shell Ready).
+// The console task: block until a key arrives (keyboard_irq sets key_pending
+// and makes it Ready), or until a shell must be started (need_shell).
 wait_for_key :: proc "contextless" () {
 	flags := arch.irq_save()
 	// Check with IRQs masked: if a key arrived after the last check, don't
 	// block. Otherwise it could arrive between the check and blocking, and
 	// nothing would ever wake us ("lost wake-up").
-	if key_pending { arch.irq_restore(flags); return }
+	if key_pending || need_shell { arch.irq_restore(flags); return }
 	tasks[current].state = .Blocked
 	timer.set_deadline(0) // switch away now (see sleep_until)
 	arch.irq_restore(flags)
@@ -139,7 +141,7 @@ task_create_with :: proc(name: string, color: u32,
 		color = color, sp = uintptr(frame), stack = stack, state = .Done,
 		table = table, // set BEFORE the task becomes Ready: the scheduler switches to it
 		brk = brk, brk_mapped = brk, // an empty heap: it starts right after the program
-		parent = parent, waiting_for = -1,
+		parent = parent, waiting_for = -1, hung_up = false,
 	}
 	intrinsics.atomic_thread_fence(.Seq_Cst)
 	tasks[slot].state = .Ready
@@ -150,11 +152,12 @@ task_create_with :: proc(name: string, color: u32,
 	return slot
 }
 
-// End task `n`. It's paused (only the shell runs commands, and the shell
-// can't be ended), so once it's marked .Done the scheduler never picks it
-// again, and its stack can be given back to the allocator straight away.
+// End task `n`. It's never the task calling this (the console task can't be
+// ended, and the kill system call refuses to end its caller), so it's paused:
+// once it's marked .Done the scheduler never picks it again, and its memory
+// can be given back straight away.
 task_kill :: proc(n: int) -> bool {
-	if n == SHELL_TASK || n == idle_slot || n < 0 || n >= task_count { return false }
+	if n == CONSOLE_TASK || n == idle_slot || n < 0 || n >= task_count { return false }
 	if tasks[n].state == .Done || tasks[n].state == .Zombie { return false }
 	flags := arch.irq_save()
 	task_ended(n, EXIT_KILLED)
@@ -177,7 +180,7 @@ task_free_memory :: proc(t: ^Task) {
 
 // Give back the memory of tasks that have ended (Done): their kernel stack,
 // pages and name. A task can't do this itself as it ends: it's still running
-// on that stack, with that page table active. The shell calls this whenever
+// on that stack, with that page table active. The console task calls this whenever
 // it wakes up, running on its own stack with the kernel's table, so no ended
 // task is in use. IRQs masked: task_create (spawn) may reuse a slot, and must
 // not do so while its memory is half freed.
@@ -205,7 +208,7 @@ task_exit :: proc "c" () {
 //     waiting for it is woken). Otherwise it's Done right away.
 //   - Its own children lose their parent: their zombies are Done (nobody
 //     will wait for them now), the living ones become orphans.
-//   - If it was the foreground program, the shell gets the prompt back.
+//   - If it was the shell (the foreground), the console task starts a new one.
 // Its memory isn't freed here: this may run on its own kernel stack.
 task_ended :: proc "contextless" (n: int, code: u64) {
 	t := &tasks[n]
@@ -220,7 +223,16 @@ task_ended :: proc "contextless" (n: int, code: u64) {
 	for i in 0 ..< task_count {
 		if i == n || tasks[i].parent != n { continue }
 		tasks[i].parent = -1
-		if tasks[i].state == .Zombie { tasks[i].state = .Done }
+		if tasks[i].state == .Zombie {
+			tasks[i].state = .Done
+		} else if n == foreground && tasks[i].state != .Done {
+			// The shell that owns the terminal ended: what it was running in
+			// the foreground loses the terminal too. Ending it needs the
+			// allocator (not here: IRQs masked, maybe on the dying task's
+			// stack), so the console task does it (Unix: the "hangup"
+			// signal, SIGHUP).
+			tasks[i].hung_up = true
+		}
 	}
 	foreground_ended(n)
 }

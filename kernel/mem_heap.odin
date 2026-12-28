@@ -1,5 +1,6 @@
 package kernel
 
+import "base:runtime"
 import "core:mem"
 import "kernel:arch"
 
@@ -293,6 +294,15 @@ show_alloc :: proc(what: string) {
 
 // Uses Odin's normal dynamic types. Not "contextless": it gets kmain's
 // context, so make/append/delete go to your allocator.
+// An Odin context that allocates with the kernel heap: for code that starts
+// without one (system calls, new kernel tasks).
+kernel_context :: proc "contextless" () -> runtime.Context {
+	context = runtime.default_context() // custom_allocator itself needs one
+	c := context
+	c.allocator = custom_allocator()
+	return c
+}
+
 memory_test :: proc() {
 	print("#foam[allocator RAM starts at] ", uintptr(raw_data(my_allocator.ram)))
 	print(", size ", len(my_allocator.ram), "\n")

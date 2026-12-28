@@ -1,0 +1,122 @@
+package kernel
+
+import "core:strings"
+import "kernel:drivers/timer"
+
+// =============================================================================
+// Kernel diagnostics: commands that look INSIDE the kernel (its heap, its
+// task table, its drawing speed). A program can't do these itself, so the
+// shell passes them to the kernel with the debug system call (SYS_DEBUG), and
+// the kernel prints the answer. Runs inside that system call, IRQs masked.
+//
+// To add one: a `case` below, and a line in sh's help (programs/sh).
+// Returns false if there's no such diagnostic.
+// =============================================================================
+
+debug_command :: proc(input: string) -> bool {
+	words := strings.fields(input)
+	defer delete(words)
+	if len(words) == 0 { return false }
+
+	switch words[0] {
+	case "mem":
+		blocks, free := 0, 0
+		for b := my_allocator.free_list; b != nil; b = b.next {
+			print("  [", uintptr(b), ", ", b.size, " B]\n")
+			blocks += 1
+			free += b.size
+		}
+		print("  ", free, " bytes free in ", blocks, " block(s)\n")
+		print("  pages: ", free_count, " of ", page_total, " free (4 KB each)\n")
+
+	case "memtest":
+		memory_test()
+
+	case "tasks":
+		for i in 0 ..< task_count {
+			t := tasks[i]
+			if t.state == .Done { continue }
+			print("  ", i, "  ", t.name)
+			if t.parent >= 0 { print(" (child of ", t.parent, ")") }
+			print("  state ", STATE_NAMES[t.state])
+			print("  switched to ", t.switches, "x")
+			print("  cpu ", t.run_ticks * 1000 / TICK_HZ, " ms")
+			if i != current { print("  frame at ", t.sp) }
+			print("\n")
+		}
+
+	case "uptime":
+		seconds := ticks / TICK_HZ
+		print("  up ", seconds / 60, " min ", seconds % 60, " s (", ticks, " timer ticks)\n")
+		real_ms := timer.micros() / 1000
+		print("  hardware counter: ", real_ms, " ms since power-on, ticks say ",
+		      ticks * 1000 / TICK_HZ, " ms since IRQs were enabled\n")
+		print("  counter frequency: ", timer.frequency(), " Hz (read from CNTFRQ_EL0)\n")
+
+	case "programs":
+		for name in PROGRAM_NAMES {
+			print("  ", name, "  ", len(program_image(name)), " bytes\n")
+		}
+		print("  each one runs at ", uintptr(USER_BASE), ", in its own address space\n")
+
+	case "elf":
+		if len(words) < 2 { print("  usage: elf NAME\n"); break }
+		image := program_image(words[1])
+		if image == nil { print("  no program called "); print(words[1]); print("\n"); break }
+		info, err := elf_check(image)
+		if err != "" { print("  #love[rejected:] ", err, "\n"); break }
+		print("  entry ", info.entry, "   heap starts at ", info.brk, "\n")
+		for s in info.segments {
+			if s.type != PT_LOAD { continue }
+			perms := [3]u8{'-', '-', '-'}
+			if s.flags & PF_R != 0 { perms[0] = 'r' }
+			if s.flags & PF_W != 0 { perms[1] = 'w' }
+			if s.flags & PF_X != 0 { perms[2] = 'x' }
+			print("  #gold[", string(perms[:]), "]  ", uintptr(s.vaddr), "  ", s.memsz, " bytes in memory, ",
+			      s.filesz, " from the file")
+			if s.memsz > s.filesz { print(" (+", s.memsz - s.filesz, " zeroed: .bss)") }
+			print("\n")
+		}
+
+	case "spawn":
+		// Another clock task, inside the kernel (kernel tasks aren't programs).
+		n := task_free_slot()
+		if n < 0 { print("  can't: already ", MAX_TASKS, " tasks (#gold[kill] one first)\n"); break }
+		buf: [6]u8 = {'c', 'l', 'o', 'c', 'k', '0' + u8(n)}
+		name := string(buf[:]) // task_create keeps its own copy
+		colors := [?]u32{FOAM, ROSE, LOVE, PINE, IRIS, GOLD}
+		if task_create(name, colors[n % len(colors)], stopwatch_task) >= 0 {
+			print("  started task ", n, ": ", name, "\n")
+			draw_status()
+		}
+
+	case "bench":
+		freq := timer.frequency()
+		N :: 20_000
+		t0 := timer.now()
+		for i in 0 ..< N { draw_glyph('A' + u8(i % 26), 0, 0, FG) }
+		glyph_ns := (timer.now() - t0) * 1_000_000_000 / freq / N
+		R :: 20
+		t0 = timer.now()
+		for _ in 0 ..< R { redraw() }
+		redraw_us := (timer.now() - t0) * 1_000_000 / freq / R
+		t0 = timer.now()
+		for _ in 0 ..< R { scroll_screen_up() }
+		scroll_us := (timer.now() - t0) * 1_000_000 / freq / R
+		redraw()
+		print("  one glyph:          ", glyph_ns, " ns (at ", font().px, " px)\n")
+		print("  full-screen redraw: ", redraw_us, " us\n")
+		print("  scroll one row:     ", scroll_us, " us\n")
+
+	case "demo":
+		print("ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz\n")
+		print("0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~\n")
+		print("Rose Pine: #love[love] #gold[gold] #rose[rose] #pine[pine] #foam[foam] #iris[iris] #subtle[subtle] #muted[muted] text\n")
+		print("Nested: #gold[gold #foam[foam] gold again] text.  Any hex color: #ff00dd[ff00dd]\n")
+		print("Not markup: #12 #xyzxyz[ ] stay as text\n")
+
+	case:
+		return false
+	}
+	return true
+}

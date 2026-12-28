@@ -18,9 +18,14 @@ SYS_PANIC :: 5
 SYS_READ  :: 6
 SYS_SPAWN :: 7
 SYS_WAIT  :: 8
+SYS_KILL  :: 9
+SYS_TIME  :: 10
+SYS_POWEROFF :: 11
+SYS_DEBUG :: 12
 
 STDIN  :: 0
 STDOUT :: 1
+STDOUT_STYLED :: 3 // write here and the kernel draws color markup: "#gold[hi]"
 ERROR  :: ~u64(0) // what a refused call returns (-1)
 
 foreign {
@@ -52,11 +57,38 @@ read_line :: proc "contextless" (buf: []u8) -> string {
 	return string(buf[:n])
 }
 
-// Start the program called `name` (as `run` would) as this program's child.
-// Returns its task id, for wait, or -1 if there's no such program or no room.
-spawn :: proc "contextless" (name: string) -> int {
-	r := syscall(SYS_SPAWN, u64(uintptr(raw_data(name))), u64(len(name)), 0)
+// Like write, but color markup is drawn: "#gold[gold text] plain". For text
+// the program wrote itself; never pass it what a user typed (they could
+// change the colors of everything after it).
+write_styled :: proc "contextless" (s: string) -> u64 {
+	return syscall(SYS_WRITE, STDOUT_STYLED, u64(uintptr(raw_data(s))), u64(len(s)))
+}
+
+// Start the program called `name` as this program's child. Returns its task
+// id, for wait, or -1 if there's no such program or no room.
+// detached: no parent: nobody can wait for it (or must), and it isn't part of
+// the foreground job, so it can't read the keyboard (the shell's `&`).
+spawn :: proc "contextless" (name: string, detached := false) -> int {
+	r := syscall(SYS_SPAWN, u64(uintptr(raw_data(name))), u64(len(name)), 1 if detached else 0)
 	return -1 if r == ERROR else int(r)
+}
+
+// End task `id`. False if there's no such task, or it may not be ended (the
+// console and idle tasks, or the caller itself: use exit).
+kill :: proc "contextless" (id: int) -> bool { return syscall(SYS_KILL, u64(id), 0, 0) != ERROR }
+
+// Microseconds since the machine was switched on.
+time_us :: proc "contextless" () -> u64 { return syscall(SYS_TIME, 0, 0, 0) }
+
+poweroff :: proc "contextless" () -> ! {
+	syscall(SYS_POWEROFF, 0, 0, 0)
+	for {}
+}
+
+// Ask the kernel to run one of its diagnostics ("mem", "tasks", "elf ask"):
+// it prints the answer itself. False if it has no such diagnostic.
+debug :: proc "contextless" (cmd: string) -> bool {
+	return syscall(SYS_DEBUG, u64(uintptr(raw_data(cmd))), u64(len(cmd)), 0) != ERROR
 }
 
 // Wait until child `id` has ended and return its exit code (255 if it

@@ -25,3 +25,4 @@ program ask
 program selfmod
 program child
 program family
+program sh
