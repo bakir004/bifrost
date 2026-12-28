@@ -37,6 +37,7 @@ foreign {
 	set_table     :: proc "c" (table: ^Page_Table) ---       // switch to another table (+ TLB flush)
 	sync_code     :: proc "c" (start: uintptr, len: int) --- // make freshly copied code executable
 	user_can_read :: proc "c" (addr: uintptr) -> bool ---    // would EL0 be allowed to read addr?
+	user_can_write :: proc "c" (addr: uintptr) -> bool ---   // ...or write it?
 	sync_table    :: proc "c" () ---                         // new entries in the ACTIVE table: make them visible
 }
 

@@ -21,9 +21,11 @@ SYS_SLEEP :: 2 // sleep(ms)           -> 0
 SYS_EXIT  :: 3 // exit(code)          -> does not return
 SYS_SBRK  :: 4 // sbrk(increment)     -> the OLD end of the heap (= start of the new bytes)
 SYS_PANIC :: 5 // panic(msg, len)     -> does not return: report msg, end the program
+SYS_READ  :: 6 // read(fd, buf, len)  -> bytes read: one typed line, '\n' included
 
 SYS_ERROR :: ~u64(0) // -1: what a failed call returns
 
+STDIN  :: 0
 STDOUT :: 1
 STDERR :: 2
 WRITE_MAX :: 4096 // longest write per call: the handler runs with IRQs masked
@@ -52,6 +54,7 @@ sync_handler :: proc "c" (sp: uintptr) -> uintptr {
 	case SYS_EXIT:  return sys_exit(sp, f.x[0])
 	case SYS_SBRK:  f.x[0] = sys_sbrk(f.x[0])
 	case SYS_PANIC: return sys_panic(sp, f.x[0], f.x[1])
+	case SYS_READ:  return sys_read(sp, f.x[0], f.x[1], f.x[2])
 	case:           f.x[0] = SYS_ERROR // no such call
 	}
 	return sp
@@ -65,6 +68,44 @@ sys_write :: proc "contextless" (fd, buf, len: u64) -> u64 {
 	bytes := ([^]u8)(uintptr(buf))[:len]
 	for b in bytes { putc(b) }
 	return len
+}
+
+// Read one line the user types into `buf` (at most `len` bytes, the '\n'
+// included). Returns how many bytes were stored.
+//
+// Only the foreground program may read (shell.odin). No line yet: it blocks;
+// the shell collects what's typed and echoes it, and Enter makes it Ready.
+//
+// The kernel can't copy the line into the program's buffer from the shell:
+// the shell runs with the kernel's page table, where the program's addresses
+// mean nothing. So it uses a trick: it moves the program's return address back
+// one instruction, to its `svc`. When it runs again, it makes the SAME call
+// again, now in its own address space, and this time the line is waiting.
+sys_read :: proc "contextless" (sp: uintptr, fd, buf, len: u64) -> uintptr {
+	f := (^arch.Trap_Frame)(sp)
+	if fd != STDIN || tasks[current].table == nil || len == 0 || !user_range_ok(buf, len, write = true) {
+		f.x[0] = SYS_ERROR
+		return sp
+	}
+	if current != foreground {
+		f.x[0] = SYS_ERROR // only the foreground program gets the keyboard
+		return sp
+	}
+	if input_ready { // the line is here: copy it out and return
+		n := min(int(len), input_len)
+		dst := ([^]u8)(uintptr(buf))
+		for i in 0 ..< n { dst[i] = input_line[i] }
+		// A line longer than the buffer: keep the rest for the next read.
+		copy(input_line[:], input_line[n:input_len])
+		input_len -= n
+		if input_len == 0 { input_ready = false }
+		f.x[0] = u64(n)
+		return sp
+	}
+	// Not yet: wait for Enter, then run this `svc` again (4 bytes = one instruction).
+	f.elr -= 4
+	tasks[current].state = .Blocked
+	return schedule(sp, pick_next())
 }
 
 // Sleep for at least `ms` milliseconds. Can't wait here (we're inside an
@@ -115,6 +156,7 @@ sys_panic :: proc "contextless" (sp: uintptr, msg, len: u64) -> uintptr {
 	}
 	print("\n  The task was ended.\n")
 	tasks[current].state = .Done
+	foreground_ended(current)
 	return schedule(sp, pick_next())
 }
 
@@ -128,6 +170,7 @@ sys_exit :: proc "contextless" (sp: uintptr, code: u64) -> uintptr {
 		return sp
 	}
 	tasks[current].state = .Done
+	foreground_ended(current)
 	return schedule(sp, pick_next())
 }
 
@@ -135,7 +178,7 @@ sys_exit :: proc "contextless" (sp: uintptr, code: u64) -> uintptr {
 // in the user region: the kernel itself can read anything, so without this
 // check a program could make it print kernel memory, or crash it with a bad
 // pointer.
-user_range_ok :: proc "contextless" (buf, len: u64) -> bool {
+user_range_ok :: proc "contextless" (buf, len: u64, write := false) -> bool {
 	start := uintptr(buf)
 	end := start + uintptr(len)
 	if end < start { return false } // wrapped around: a huge len
@@ -143,7 +186,8 @@ user_range_ok :: proc "contextless" (buf, len: u64) -> bool {
 	// with its own table (which is active: we're handling its system call).
 	// The check can't disagree with what the hardware would enforce.
 	for page := start &~ (PAGE_SIZE - 1); page < end; page += PAGE_SIZE {
-		if !arch.user_can_read(page) { return false }
+		ok := arch.user_can_write(page) if write else arch.user_can_read(page)
+		if !ok { return false }
 	}
 	return true
 }
@@ -165,5 +209,6 @@ user_crashed :: proc "contextless" (sp: uintptr, esr: u64) -> uintptr {
 	print("\n  (instruction at ", uintptr(f.elr), "). The task was ended.\n")
 
 	tasks[current].state = .Done
+	foreground_ended(current)
 	return schedule(sp, pick_next())
 }

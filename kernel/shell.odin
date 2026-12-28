@@ -18,6 +18,43 @@ line_len: int
 
 PROMPT :: "#iris[bf>] "
 
+// ---- The foreground program ---------------------------------------------
+// `run NAME` starts a program in the FOREGROUND: the shell prints no prompt
+// while it runs, and typing goes to the program (read(), trap_syscall.odin)
+// instead of to the shell. Enter hands a line over; Ctrl+C ends the program.
+// When it ends, however that happens, foreground_ended prints the prompt
+// again. `run NAME &` starts it in the background: the prompt comes back at
+// once, and the program may not read.
+foreground := -1   // the task that owns the keyboard and the prompt, or -1
+started_foreground: bool // set by `run`: the program, not this command, owes the next prompt
+input_line: [LINE_MAX]u8
+input_len: int
+input_ready: bool  // Enter was pressed: the line is complete, the foreground program may take it
+
+foreground_key :: proc(c: u8) {
+	if input_ready { return } // the program hasn't taken the last line yet
+	switch c {
+	case CTRL_C:
+		print("#love[^C]\n")
+		task_kill(foreground) // foreground_ended prints the prompt
+	case '\n':
+		putc('\n')
+		input_line[input_len] = '\n' // there's always room: see the LINE_MAX - 1 below
+		input_len += 1
+		input_ready = true
+		// Waiting in read(): wake it. Otherwise the line waits for its next read.
+		if tasks[foreground].state == .Blocked { tasks[foreground].state = .Ready }
+	case '\b':
+		if input_len > 0 { input_len -= 1; putc('\b') }
+	case ' ' ..= '~':
+		if input_len < LINE_MAX - 1 {
+			input_line[input_len] = c
+			input_len += 1
+			putc(c)
+		}
+	}
+}
+
 STATE_NAMES := [Task_State]string{
 	.Ready = "ready   ", .Running = "running ", .Sleeping = "sleeping", .Blocked = "blocked ", .Done = "done    ",
 }
@@ -28,14 +65,26 @@ shell_start :: proc() {
 	print(PROMPT)
 }
 
+// Task `n` just ended (exit, panic, crash, Ctrl+C or kill). If it was the
+// foreground program, the keyboard and the prompt belong to the shell again.
+// Runs with IRQs masked (in a system call or exception, or from task_kill).
+foreground_ended :: proc "contextless" (n: int) {
+	if n != foreground { return }
+	foreground, input_len, input_ready = -1, 0, false
+	print(PROMPT)
+}
+
 // One typed character.
 shell_key :: proc(c: u8) {
+	if foreground >= 0 { foreground_key(c); return }
+
 	switch c {
 	case '\n':
 		putc('\n')
+		started_foreground = false
 		run_command(string(line[:line_len]))
 		line_len = 0
-		print(PROMPT)
+		if !started_foreground { print(PROMPT) }
 	case '\b':
 		// Only erase what was typed, never the prompt.
 		if line_len > 0 {
@@ -68,7 +117,8 @@ run_command :: proc(input: string) {
 		print("  #gold[uptime]    time since boot\n")
 		print("  #gold[tasks]     list the tasks\n")
 		print("  #gold[spawn]     start another clock task that tracks its own time\n")
-		print("  #gold[run] NAME  start a user program (#gold[programs] lists them)\n")
+		print("  #gold[run] NAME  start a user program (#gold[programs] lists them); Ctrl+C ends it\n")
+		print("  #gold[run] NAME &  ...in the background: the prompt comes back at once\n")
 		print("  #gold[programs]  list the user programs\n")
 		print("  #gold[kill] N    end task N (see tasks for the numbers; #gold[end] N works too)\n")
 		print("  #gold[demo]      font and color test\n")
@@ -148,10 +198,19 @@ run_command :: proc(input: string) {
 		if len(words) < 2 { print("  usage: run NAME   (#gold[programs] lists them)\n"); break }
 		image := program_image(words[1])
 		if image == nil { print("  no program called "); print(words[1]); print("\n"); break }
+		background := len(words) >= 3 && words[2] == "&"
 		// The program runs at EL0 and reaches the kernel only through `svc`.
-		if task_create_user(words[1], ROSE, image) < 0 {
-			print("  can't: no free task slot, or out of pages\n")
+		// IRQs masked from creating it to recording it as the foreground: it
+		// can't run, and so can't end, before `foreground` names it.
+		flags := arch.irq_save()
+		slot := task_create_user(words[1], ROSE, image)
+		if slot >= 0 && !background {
+			foreground = slot
+			input_len, input_ready = 0, false
+			started_foreground = true
 		}
+		arch.irq_restore(flags)
+		if slot < 0 { print("  can't: no free task slot, or out of pages\n") }
 
 	case "kill", "end":
 		if len(words) < 2 { print("  usage: kill N   (N from the tasks command)\n"); break }

@@ -24,9 +24,11 @@ foreign {
 	@(link_name = "prog_heap_end")      heap_end_sym:   u8
 	@(link_name = "prog_oob_start")     oob_start:     u8
 	@(link_name = "prog_oob_end")       oob_end:       u8
+	@(link_name = "prog_ask_start")     ask_start:     u8
+	@(link_name = "prog_ask_end")       ask_end:       u8
 }
 
-PROGRAM_NAMES := [?]string{"hello", "crashme", "sneaky", "spin", "counter", "peek", "heap", "oob"}
+PROGRAM_NAMES := [?]string{"hello", "crashme", "sneaky", "spin", "counter", "peek", "heap", "oob", "ask"}
 
 // The bytes of program `name` (empty if there's no such program).
 program_image :: proc "contextless" (name: string) -> []u8 {
@@ -42,6 +44,7 @@ program_image :: proc "contextless" (name: string) -> []u8 {
 	case "peek":    return bytes(&peek_start,    &peek_end)
 	case "heap":    return bytes(&heap_start_sym, &heap_end_sym)
 	case "oob":     return bytes(&oob_start,     &oob_end)
+	case "ask":     return bytes(&ask_start,     &ask_end)
 	}
 	return nil
 }

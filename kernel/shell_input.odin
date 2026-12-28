@@ -21,6 +21,9 @@ KEY_PGDN_CH :: u8(0x83)
 
 shift: bool // a Shift key is held
 cmd:   bool // Cmd (a.k.a. Meta / Super / Windows key) is held
+ctrl:  bool // Control is held
+
+CTRL_C :: u8(0x03) // what Ctrl+C produces: ASCII "end of text", as on every terminal
 
 // The next character typed, if there is one. Modifier keys and releases only
 // update `shift` / `cmd` and produce no character.
@@ -34,6 +37,9 @@ read_char :: proc "contextless" () -> (ch: u8, ok: bool) {
 		case keyboard.KEY_LEFTMETA, keyboard.KEY_RIGHTMETA:
 			cmd = ev.value != keyboard.RELEASED
 			continue
+		case keyboard.KEY_LEFTCTRL, keyboard.KEY_RIGHTCTRL:
+			ctrl = ev.value != keyboard.RELEASED
+			continue
 		}
 		if ev.value == keyboard.RELEASED { continue }
 		switch ev.code {
@@ -44,6 +50,7 @@ read_char :: proc "contextless" () -> (ch: u8, ok: bool) {
 		}
 		if int(ev.code) >= len(keymap) { continue } // unmapped key
 		c := keymap_shift[ev.code] if shift else keymap[ev.code]
+		if ctrl && c == 'c' { return CTRL_C, true }
 		if c != 0 { return c, true }
 	}
 }

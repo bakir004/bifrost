@@ -152,6 +152,7 @@ task_kill :: proc(n: int) -> bool {
 	intrinsics.atomic_thread_fence(.Seq_Cst)
 	task_free_memory(&tasks[n])
 	if n == clock_slot { clock_slot = -1 } // the uptime clock: draw_status blanks its corner
+	foreground_ended(n)
 	draw_status()
 	return true
 }

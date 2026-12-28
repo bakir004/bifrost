@@ -268,3 +268,14 @@ user_can_read:
     and     x0, x0, #1      // 1 = fault
     eor     x0, x0, #1      // 1 = readable
     ret
+
+// user_can_write(addr): the same question for a WRITE (`at s1e0w`). A
+// program's code is readable but not writable, so read() must use this one.
+.global user_can_write
+user_can_write:
+    at      s1e0w, x0
+    isb
+    mrs     x0, par_el1
+    and     x0, x0, #1      // 1 = fault
+    eor     x0, x0, #1      // 1 = writable
+    ret

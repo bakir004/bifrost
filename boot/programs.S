@@ -20,3 +20,4 @@ program counter
 program peek
 program heap
 program oob
+program ask

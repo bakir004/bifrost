@@ -15,6 +15,8 @@ REPEAT   :: 2 // held down: the device repeats it
 
 // Key codes are key POSITIONS (Linux numbering), not letters: 30 is the key
 // where 'a' is on a US keyboard. The core turns them into characters.
+KEY_LEFTCTRL   :: 29
+KEY_RIGHTCTRL  :: 97
 KEY_LEFTSHIFT  :: 42
 KEY_RIGHTSHIFT :: 54
 KEY_UP         :: 103

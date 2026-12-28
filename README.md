@@ -160,7 +160,8 @@ needed: the font and the programs are inside the kernel image.
 ```
 bf> help                 the list of commands
 bf> programs             the user programs
-bf> run heap             start one (it runs alongside the shell)
+bf> run ask              start one in the foreground: it gets your typing, Ctrl+C ends it
+bf> run counter &        start one in the background: the prompt comes back at once
 bf> tasks                what's running
 bf> kill 3               end task 3
 bf> mem                  the kernel heap's free list and free pages
@@ -180,6 +181,7 @@ The user programs are small demos and tests:
 | `peek` | reads unmapped memory in its own address space: a translation fault |
 | `sneaky` | tries to mask interrupts: a privileged instruction at EL0 |
 | `oob` | an index out of bounds: Odin's check, reported by the kernel |
+| `ask` | reads what you type (the `read` system call); Ctrl+C ends it |
 
 ## How it's organized
 
