@@ -2,6 +2,7 @@ package kernel
 
 import "core:strings"
 import "kernel:drivers/timer"
+import "lib:elf"
 
 // =============================================================================
 // Kernel diagnostics: commands that look INSIDE the kernel (its heap, its
@@ -21,7 +22,7 @@ debug_command :: proc(input: string) -> bool {
 	switch words[0] {
 	case "mem":
 		blocks, free := 0, 0
-		for b := my_allocator.free_list; b != nil; b = b.next {
+		for b := kernel_heap.free_list; b != nil; b = b.next {
 			print("  [", uintptr(b), ", ", b.size, " B]\n")
 			blocks += 1
 			free += b.size
@@ -63,15 +64,15 @@ debug_command :: proc(input: string) -> bool {
 		if len(words) < 2 { print("  usage: elf NAME\n"); break }
 		image := program_image(words[1])
 		if image == nil { print("  no program called "); print(words[1]); print("\n"); break }
-		info, err := elf_check(image)
+		info, err := elf.check(image, USER_BASE, u64(USER_HEAP_LIMIT), PAGE_SIZE)
 		if err != "" { print("  #love[rejected:] ", err, "\n"); break }
 		print("  entry ", info.entry, "   heap starts at ", info.brk, "\n")
 		for s in info.segments {
-			if s.type != PT_LOAD { continue }
+			if s.type != elf.PT_LOAD { continue }
 			perms := [3]u8{'-', '-', '-'}
-			if s.flags & PF_R != 0 { perms[0] = 'r' }
-			if s.flags & PF_W != 0 { perms[1] = 'w' }
-			if s.flags & PF_X != 0 { perms[2] = 'x' }
+			if s.flags & elf.PF_R != 0 { perms[0] = 'r' }
+			if s.flags & elf.PF_W != 0 { perms[1] = 'w' }
+			if s.flags & elf.PF_X != 0 { perms[2] = 'x' }
 			print("  #gold[", string(perms[:]), "]  ", uintptr(s.vaddr), "  ", s.memsz, " bytes in memory, ",
 			      s.filesz, " from the file")
 			if s.memsz > s.filesz { print(" (+", s.memsz - s.filesz, " zeroed: .bss)") }

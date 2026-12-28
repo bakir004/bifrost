@@ -1,4 +1,4 @@
-package heap
+package heapdemo
 
 import "programs:std"
 
@@ -45,9 +45,8 @@ main :: proc "c" () {
 
 	// 3. Free everything: the freed blocks merge back into one.
 	delete(squares)
-	n := 0
-	for f := std.free_list; f != nil; f = f.next { n += 1 }
-	std.printf("heap: after freeing everything, the free list has {} block(s), {} KB\n", n, std.free_list.size / 1024)
+	n, bytes := std.heap_stats()
+	std.printf("heap: after freeing everything, the free list has {} block(s), {} KB\n", n, bytes / 1024)
 
 	// 4. More than there's room for before the stack: the kernel refuses.
 	if std.sbrk(64 * 1024 * 1024) == nil {

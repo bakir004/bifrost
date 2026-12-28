@@ -22,7 +22,7 @@ endif
 QEMU := qemu-system-aarch64 -name Bifrost -machine virt,gic-version=3 $(CPU) -m 128M -serial stdio -device ramfb \
         -global virtio-mmio.force-legacy=false -device virtio-keyboard-device
 
-.PHONY: all run debug clean
+.PHONY: all run debug clean test
 
 all: $(KERNEL)
 
@@ -46,9 +46,9 @@ $(BUILD)/programs/start.o: programs/std/start.S | $(BUILD)
 	mkdir -p $(BUILD)/programs
 	clang --target=aarch64-none-elf -c $< -o $@
 
-$(BUILD)/programs/%.elf: programs/%/*.odin programs/std/*.odin $(BUILD)/programs/start.o programs/program.ld
+$(BUILD)/programs/%.elf: programs/%/*.odin programs/std/*.odin $(wildcard lib/*/*.odin) $(BUILD)/programs/start.o programs/program.ld
 	mkdir -p $(BUILD)/programs/$*
-	odin build programs/$* $(BASEFLAGS) -collection:programs=$(CURDIR)/programs -out:$(BUILD)/programs/$*/$*.o
+	odin build programs/$* $(BASEFLAGS) -collection:programs=$(CURDIR)/programs -collection:lib=$(CURDIR)/lib -out:$(BUILD)/programs/$*/$*.o
 	ld.lld -T programs/program.ld --defsym=PROG_BASE=$(USER_BASE) -nostdlib --gc-sections \
 	       -z max-page-size=4096 --orphan-handling=error \
 	       $(BUILD)/programs/start.o $(BUILD)/programs/$*/*.o -o $@
@@ -75,15 +75,15 @@ $(BUILD)/font.o: assets/font.bin # made by tools/make-font.py
 # The kernel is several Odin packages (kernel/, kernel/arch, kernel/drivers/...).
 # The "kernel" collection lets them import each other as "kernel:arch" etc.
 # Odin emits one .o per package, so they go into their own folder.
-ODIN_SRC := $(shell find kernel -name '*.odin')
+ODIN_SRC := $(shell find kernel lib -name '*.odin')
 
 $(BUILD)/odin/.stamp: $(ODIN_SRC) | $(BUILD)
 	rm -rf $(BUILD)/odin && mkdir -p $(BUILD)/odin
-	odin build kernel $(ODINFLAGS) -collection:kernel=$(CURDIR)/kernel -out:$(BUILD)/odin/kernel.o
+	odin build kernel $(ODINFLAGS) -collection:kernel=$(CURDIR)/kernel -collection:lib=$(CURDIR)/lib -out:$(BUILD)/odin/kernel.o
 	touch $@
 
 $(KERNEL): $(ASM_OBJS) $(BUILD)/odin/.stamp linker.ld
-	ld.lld -T linker.ld $(POOL_SYMS) --orphan-handling=error -nostdlib --gc-sections $(ASM_OBJS) $(BUILD)/odin/*.o -o $@
+	ld.lld -T linker.ld $(POOL_SYMS) --orphan-handling=error -nostdlib --gc-sections $(ASM_OBJS) $(BUILD)/odin/*.o -Map=$(BUILD)/kernel.map -o $@
 
 # Bring QEMU's window to the front once it appears (via AeroSpace, the window
 # manager). The helper runs in the background so QEMU keeps this terminal for
@@ -99,6 +99,13 @@ debug: $(KERNEL)
 
 $(BUILD):
 	mkdir -p $(BUILD)
+
+# The live memory debugger, on the host: start `make run` first, then open
+# http://127.0.0.1:8817
+
+# Host tests for the pure packages (lib/): run on the Mac, no QEMU.
+test:
+	odin test tests -collection:lib=$(CURDIR)/lib
 
 clean:
 	rm -rf $(BUILD)

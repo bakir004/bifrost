@@ -130,6 +130,7 @@ make run              # build and boot (Apple Silicon Mac: uses hvf)
 make run ACCEL=tcg    # everywhere else: Intel/AMD hosts, Intel Macs, Linux.
                       # Also useful on a Mac for debugging: `-d int` logging works
 make debug            # boot paused, waiting for a debugger on port 1234
+make test             # host tests for lib/ (on your machine, no QEMU)
 make clean
 ```
 
@@ -224,9 +225,13 @@ kernel/      the kernel (Odin)
   main.odin  kmain: the boot sequence
 programs/    user programs, each built and linked separately
   std/       their standard library and startup code
+lib/         pure packages, shared and tested on the host
+  heap/      the free-list allocator (the kernel heap and every program's heap)
+  elf/       reading and checking ELF files (the kernel's loader maps them)
+tests/       host tests for lib/: `make test`
 assets/      font.bin, the pre-rendered font
 docs/        the pictures in this README
-tools/       make-font.py, memory-map.py, focus-qemu.sh
+tools/       make-font.py, memory-map.py (+ kernelsyms.py), focus-qemu.sh
 linker.ld    the kernel's memory layout
 ```
 
