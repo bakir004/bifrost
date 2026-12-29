@@ -21,6 +21,7 @@ REG_QUEUE_NOTIFY        :: 0x050
 REG_INTERRUPT_STATUS    :: 0x060 // why the device raised its wire (bit 0: a queue has new buffers)
 REG_INTERRUPT_ACK       :: 0x064 // write those same bits back to lower the wire
 REG_STATUS              :: 0x070
+REG_CONFIG              :: 0x100 // device-specific settings start here (a disk's size, ...)
 REG_QUEUE_DESC          :: 0x080 // low 32 bits; high at +4
 REG_QUEUE_AVAIL         :: 0x090
 REG_QUEUE_USED          :: 0x0a0
@@ -47,6 +48,7 @@ QUEUE_SIZE :: 16
 
 // "Here is a buffer": address + length.
 Virtq_Desc :: struct #align(16) { addr: u64, len: u32, flags: u16, next: u16 }
+DESC_F_NEXT  :: 1 // the request continues in descriptor `next` (a chain)
 DESC_F_WRITE :: 2 // the device writes into this buffer (rather than reading it)
 // Driver -> device: "these buffers are free for you to use".
 Virtq_Avail :: struct { flags: u16, idx: u16, ring: [QUEUE_SIZE]u16 }

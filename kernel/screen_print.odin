@@ -5,7 +5,14 @@ import "kernel:drivers/uart"
 // Every character goes to two places: the serial port (your terminal) and the
 // screen (screen_console.odin).
 putc :: proc "contextless" (c: u8) {
-	uart.putc(c)
+	if c == '\b' {
+		// On the screen '\b' removes the last character. A terminal (the
+		// Mac's, on the serial port) only moves its cursor back for it: the
+		// usual way to ERASE there is back, a space over it, back again.
+		uart.putc('\b'); uart.putc(' '); uart.putc('\b')
+	} else {
+		uart.putc(c)
+	}
 	screen_putc(c)
 }
 

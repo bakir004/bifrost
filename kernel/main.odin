@@ -5,6 +5,7 @@ import "base:runtime"
 import "kernel:arch"
 import "kernel:board"
 import "kernel:drivers/gic"
+import "kernel:drivers/disk"
 import "kernel:drivers/keyboard"
 import "kernel:drivers/timer"
 import "kernel:drivers/uart"
@@ -54,6 +55,17 @@ kmain :: proc "c" () {
 
 	if !keyboard.init() {
 		print("no keyboard (run with -device virtio-keyboard-device)\n")
+	}
+	if disk.init() {
+		print("Disk: ", disk.blocks, " blocks of 4 KB (", disk.blocks * disk.BLOCK_SIZE / (1024 * 1024), " MB)")
+		if fs_mount() {
+			install_programs() // /bin: the built-in programs, as files
+			print(", with a file system (programs in /bin).\n")
+		} else {
+			print(", no file system yet: run #gold[/bin/format].\n")
+		}
+	} else {
+		print("no disk (run with -device virtio-blk-device)\n")
 	}
 
 	tasks_init()                                   // kmain becomes task 0: the console

@@ -25,4 +25,6 @@ program ask
 program selfmod
 program child
 program family
+program format
+program fstest
 program sh

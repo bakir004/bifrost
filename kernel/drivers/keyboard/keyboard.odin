@@ -40,7 +40,7 @@ read :: proc "contextless" () -> (Key_Event, bool) {
 		id, ok := virtio.next_used(&queue)
 		if !ok { return {}, false }
 		ev := events[id]
-		virtio.give_back(dev, EVENT_QUEUE, &queue, id) // the buffer can be filled again
+		virtio.offer(dev, EVENT_QUEUE, &queue, id) // the buffer can be filled again
 		if ev.type == EV_KEY { return {ev.code, ev.value}, true }
 	}
 }

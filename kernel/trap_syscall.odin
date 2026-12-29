@@ -1,6 +1,7 @@
 package kernel
 
 import "kernel:arch"
+import "kernel:drivers/disk"
 import "kernel:drivers/timer"
 
 // =============================================================================
@@ -29,6 +30,12 @@ SYS_KILL  :: 9 // kill(id)            -> 0: end another task
 SYS_TIME  :: 10 // time()             -> microseconds since power-on
 SYS_POWEROFF :: 11 // poweroff()      -> does not return: turn the machine off
 SYS_DEBUG :: 12 // debug(cmd, len)    -> 0: run a kernel diagnostic (debug.odin), it prints the answer
+SYS_DISK_SIZE  :: 13 // disk_size()        -> the disk's size in 4 KB blocks
+SYS_DISK_READ  :: 14 // disk_read(n, buf)  -> 0: block n of the disk into buf (4 KB)
+SYS_DISK_WRITE :: 15 // disk_write(n, buf) -> 0: buf (4 KB) onto block n of the disk
+// 16..20: files (fs_syscalls.odin)
+SYS_READ_KEY :: 21 // read_key()        -> the next key, in raw mode (tty.odin)
+SYS_TTY_MODE :: 22 // tty_mode(raw)     -> 0: 1 = raw (keys one by one), 0 = cooked (whole lines)
 
 SPAWN_DETACHED :: 1 // spawn flag: no parent (nobody waits for it), not in the foreground job
 
@@ -67,6 +74,18 @@ sync_handler :: proc "c" (sp: uintptr) -> uintptr {
 	case SYS_READ:  return sys_read(sp, f.x[0], f.x[1], f.x[2])
 	case SYS_WAIT:  return sys_wait(sp, f.x[0])
 	case SYS_TIME:  f.x[0] = timer.micros()
+	case SYS_DISK_SIZE:  f.x[0] = disk.blocks if disk.present() else SYS_ERROR
+	case SYS_DISK_READ:  f.x[0] = sys_disk_read(f.x[0], f.x[1])
+	case SYS_DISK_WRITE: f.x[0] = sys_disk_write(f.x[0], f.x[1])
+	case SYS_READ_KEY: return sys_read_key(sp)
+	case SYS_TTY_MODE: f.x[0] = sys_tty_mode(f.x[0])
+	case SYS_OPEN:    f.x[0] = sys_open(f.x[0], f.x[1], f.x[2])
+	case SYS_CLOSE:   f.x[0] = sys_close(f.x[0])
+	case SYS_READDIR: f.x[0] = sys_readdir(f.x[0], f.x[1], f.x[2])
+	case SYS_MKDIR:   f.x[0] = sys_mkdir(f.x[0], f.x[1])
+	case SYS_REMOVE:  f.x[0] = sys_remove(f.x[0], f.x[1])
+	case SYS_CHDIR:   f.x[0] = sys_chdir(f.x[0], f.x[1])
+	case SYS_GETCWD:  f.x[0] = sys_getcwd(f.x[0], f.x[1])
 	case SYS_POWEROFF:
 		print("  powering off. bye!\n")
 		arch.power_off()
@@ -90,7 +109,8 @@ sync_handler :: proc "c" (sp: uintptr) -> uintptr {
 // Print `len` bytes at `buf` to the console (screen + serial port).
 // Plain bytes: no color markup, so a program's '#' and ']' print as-is.
 sys_write :: proc "contextless" (fd, buf, len: u64) -> u64 {
-	if fd != STDOUT && fd != STDERR && fd != STDOUT_STYLED { return SYS_ERROR } // no files yet
+	if fd >= FIRST_FILE_FD { return sys_file_write(fd, buf, len) } // a file (fs_syscalls.odin)
+	if fd != STDOUT && fd != STDERR && fd != STDOUT_STYLED { return SYS_ERROR }
 	if len > WRITE_MAX || !user_range_ok(buf, len) { return SYS_ERROR }
 	bytes := ([^]u8)(uintptr(buf))[:len]
 	if fd == STDOUT_STYLED {
@@ -114,6 +134,7 @@ sys_write :: proc "contextless" (fd, buf, len: u64) -> u64 {
 // again, now in its own address space, and this time the line is waiting.
 sys_read :: proc "contextless" (sp: uintptr, fd, buf, len: u64) -> uintptr {
 	f := (^arch.Trap_Frame)(sp)
+	if fd >= FIRST_FILE_FD { f.x[0] = sys_file_read(fd, buf, len); return sp } // a file: never blocks
 	if fd != STDIN || tasks[current].table == nil || len == 0 || !user_range_ok(buf, len, write = true) {
 		f.x[0] = SYS_ERROR
 		return sp
@@ -143,19 +164,48 @@ sys_read :: proc "contextless" (sp: uintptr, fd, buf, len: u64) -> uintptr {
 // id, for wait. The name is copied out of the program's memory first: the
 // kernel never keeps pointers into a program.
 NAME_MAX :: 32
-sys_spawn :: proc(name, len, flags: u64) -> u64 {
-	if tasks[current].table == nil || len == 0 || len > NAME_MAX || !user_range_ok(name, len) { return SYS_ERROR }
-	buf: [NAME_MAX]u8
-	n := copy(buf[:], ([^]u8)(uintptr(name))[:len])
-	image := program_image(string(buf[:n]))
+sys_spawn :: proc(name, size, flags: u64) -> u64 {
+	if tasks[current].table == nil || size == 0 || size > u64(PATH_MAX) || !user_range_ok(name, size) { return SYS_ERROR }
+	buf: [PATH_MAX]u8
+	n := copy(buf[:], ([^]u8)(uintptr(name))[:size])
+	what := string(buf[:n])
+
+	// Which program: a path ("./hello", "/bin/hello", "tools/x") is that file;
+	// a plain name (a program starting another: family -> "child") is
+	// /bin/NAME. With no file system yet, /bin/NAME and NAME are the kernel's
+	// built-in copy: before format installs them, the built-ins ARE /bin, so
+	// /bin/format works on a blank disk.
+	task_name := what
+	for i in 0 ..< len(what) { if what[i] == '/' { task_name = what[i + 1:] } }
+	if task_name == "" || len(task_name) > NAME_MAX { return SYS_ERROR }
+	image: []u8
+	from_file := false
+	path_buf: [PATH_MAX]u8
+	if task_name != what {
+		if fs_ready() {
+			data, err := read_whole_file(what)
+			if err != nil { return fs_result(err) }
+			image, from_file = data, true
+		} else if what[0] == '/' && what == join(path_buf[:], "/bin/", task_name) {
+			image = program_image(task_name) // no disk yet: the built-in
+		}
+		if image == nil { return SYS_ERROR }
+	} else if fs_ready() {
+		if data, err := read_whole_file(join(path_buf[:], "/bin/", what)); err == nil {
+			image, from_file = data, true
+		}
+	}
+	if !from_file && image == nil { image = program_image(task_name) }
 	if image == nil { return SYS_ERROR }
+	defer if from_file { delete(image) } // the loader copied what it needs into the task's pages
 	parent := -1 if flags & SPAWN_DETACHED != 0 else current
 	// The heap limit rides in the high bits: it's whole pages, so its low 12
 	// bits are always 0 and free for the flags.
 	heap_limit := uintptr(flags &~ 0xfff)
 	if heap_limit == 0 { heap_limit = HEAP_DEFAULT_LIMIT }
-	slot, _ := task_create_user(string(buf[:n]), FOAM, image, parent = parent, heap_limit = heap_limit)
+	slot, _ := task_create_user(task_name, FOAM, image, parent = parent, heap_limit = heap_limit)
 	if slot < 0 { return SYS_ERROR }
+	tasks[slot].cwd = tasks[current].cwd // it starts in our current folder (it can't run yet: IRQs are masked)
 	draw_status()
 	return u64(slot)
 }
@@ -301,4 +351,33 @@ user_crashed :: proc "contextless" (sp: uintptr, esr: u64) -> uintptr {
 
 	task_ended(current, EXIT_KILLED)
 	return schedule(sp, pick_next())
+}
+
+// ---- The raw disk ------------------------------------------------------------
+// Any program may read and write any block: like a Unix program with root
+// opening /dev/disk. That's what a formatter needs. A raw write changes the
+// file system behind the kernel's back, so after one the kernel closes every
+// open file and mounts the disk again (fs_forget). Programs should use files
+// instead; one day raw access should be locked away.
+//
+// The disk copies data by PHYSICAL address, but a program's buffer is at a
+// virtual one (0x1_0000_0000 + ...), which means something only in the
+// program's own page table. So the kernel copies through a buffer of its own,
+// in .bss, where virtual == physical: a "bounce buffer". One is enough: these
+// calls run with IRQs masked, so they never overlap.
+@(private="file") bounce: [disk.BLOCK_SIZE]u8
+
+sys_disk_read :: proc "contextless" (block, buf: u64) -> u64 {
+	if !user_range_ok(buf, disk.BLOCK_SIZE, write = true) { return SYS_ERROR }
+	if !disk.read_block(block, bounce[:]) { return SYS_ERROR }
+	copy(([^]u8)(uintptr(buf))[:disk.BLOCK_SIZE], bounce[:])
+	return 0
+}
+
+sys_disk_write :: proc "contextless" (block, buf: u64) -> u64 {
+	if !user_range_ok(buf, disk.BLOCK_SIZE) { return SYS_ERROR }
+	copy(bounce[:], ([^]u8)(uintptr(buf))[:disk.BLOCK_SIZE])
+	ok := disk.write_block(block, bounce[:])
+	fs_forget() // the file system changed behind its back: drop the cache, look again
+	return 0 if ok else SYS_ERROR
 }

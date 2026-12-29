@@ -1,5 +1,7 @@
 package std
 
+import "lib:fs"
+
 // =============================================================================
 // std: what every program links with to talk to the kernel. Its standard
 // library, the role libc plays for C programs.
@@ -22,6 +24,18 @@ SYS_KILL  :: 9
 SYS_TIME  :: 10
 SYS_POWEROFF :: 11
 SYS_DEBUG :: 12
+SYS_DISK_SIZE  :: 13
+SYS_DISK_READ  :: 14
+SYS_DISK_WRITE :: 15
+SYS_OPEN    :: 16
+SYS_CLOSE   :: 17
+SYS_READDIR :: 18
+SYS_MKDIR   :: 19
+SYS_REMOVE  :: 20
+SYS_READ_KEY :: 21
+SYS_TTY_MODE :: 22
+SYS_CHDIR    :: 23
+SYS_GETCWD   :: 24
 
 STDIN  :: 0
 STDOUT :: 1
@@ -64,7 +78,8 @@ write_styled :: proc "contextless" (s: string) -> u64 {
 	return syscall(SYS_WRITE, STDOUT_STYLED, u64(uintptr(raw_data(s))), u64(len(s)))
 }
 
-// Start the program called `name` as this program's child. Returns its task
+// Start a program as this program's child. `name` is a program in /bin
+// ("hello"), or the path of a program file ("./hello", "/bin/hello"). Returns its task
 // id, for wait, or -1 if there's no such program or no room.
 // detached: no parent: nobody can wait for it (or must), and it isn't part of
 // the foreground job, so it can't read the keyboard (the shell's `&`).
@@ -116,4 +131,109 @@ exit :: proc "contextless" (code: u64) -> ! {
 sbrk :: proc "contextless" (n: uint) -> rawptr {
 	r := syscall(SYS_SBRK, u64(n), 0, 0)
 	return nil if r == ERROR else rawptr(uintptr(r))
+}
+
+// ---- The raw disk: whole 4 KB blocks, numbered from 0 -------------------------
+
+DISK_BLOCK_SIZE :: 4096
+
+// How many blocks the disk has, or -1 if there's no disk.
+disk_blocks :: proc "contextless" () -> int {
+	r := syscall(SYS_DISK_SIZE, 0, 0, 0)
+	return -1 if r == ERROR else int(r)
+}
+
+// Block `n` of the disk into `buf` (at least 4 KB). false if the kernel refused.
+disk_read :: proc "contextless" (n: int, buf: []u8) -> bool {
+	if len(buf) < DISK_BLOCK_SIZE { return false }
+	return syscall(SYS_DISK_READ, u64(n), u64(uintptr(raw_data(buf))), 0) == 0
+}
+
+// The first 4 KB of `buf` onto block `n` of the disk.
+disk_write :: proc "contextless" (n: int, buf: []u8) -> bool {
+	if len(buf) < DISK_BLOCK_SIZE { return false }
+	return syscall(SYS_DISK_WRITE, u64(n), u64(uintptr(raw_data(buf))), 0) == 0
+}
+
+// ---- Files (kernel/fs_syscalls.odin) -------------------------------------------
+// Paths start at the root folder: "notes.txt", "docs/notes.txt", "/docs".
+// Every call says WHY it failed: an fs.Error (fs.error_text turns it into words).
+
+// The kernel's answer: a result, or -code for an error.
+@(private="file")
+fs_answer :: proc "contextless" (r: u64) -> (u64, fs.Error) {
+	if r > ~u64(0) - 64 { return 0, fs.Error(~r + 1) } // -1 .. -64: an error code
+	return r, nil
+}
+
+// Open `path`. flags: fs.OPEN_WRITE, OPEN_CREATE, OPEN_TRUNCATE, OPEN_APPEND
+// (0: read only). Returns the file descriptor for read_file / write_file / close.
+open :: proc "contextless" (path: string, flags: u64 = 0) -> (fd: int, err: fs.Error) {
+	r, e := fs_answer(syscall(SYS_OPEN, u64(uintptr(raw_data(path))), u64(len(path)), flags))
+	return int(r), e
+}
+
+close :: proc "contextless" (fd: int) { syscall(SYS_CLOSE, u64(fd), 0, 0) }
+
+// Up to len(buf) bytes from where the file is at; 0 at its end.
+read_file :: proc "contextless" (fd: int, buf: []u8) -> (n: int, err: fs.Error) {
+	r, e := fs_answer(syscall(SYS_READ, u64(fd), u64(uintptr(raw_data(buf))), u64(len(buf))))
+	return int(r), e
+}
+
+write_file :: proc "contextless" (fd: int, data: []u8) -> (n: int, err: fs.Error) {
+	r, e := fs_answer(syscall(SYS_WRITE, u64(fd), u64(uintptr(raw_data(data))), u64(len(data))))
+	return int(r), e
+}
+
+// The folder's next entry ("." and ".." included). false: no more.
+readdir :: proc "contextless" (fd: int, info: ^fs.Dir_Info) -> (got: bool, err: fs.Error) {
+	r, e := fs_answer(syscall(SYS_READDIR, u64(fd), u64(uintptr(info)), size_of(fs.Dir_Info)))
+	return r == 1, e
+}
+
+mkdir :: proc "contextless" (path: string) -> fs.Error {
+	_, e := fs_answer(syscall(SYS_MKDIR, u64(uintptr(raw_data(path))), u64(len(path)), 0))
+	return e
+}
+
+// Remove a file, or an empty folder.
+remove :: proc "contextless" (path: string) -> fs.Error {
+	_, e := fs_answer(syscall(SYS_REMOVE, u64(uintptr(raw_data(path))), u64(len(path)), 0))
+	return e
+}
+
+// ---- The terminal in raw mode (kernel/tty.odin) ----------------------------------
+// Normally (cooked) the kernel edits what you type and read() gets whole
+// lines. In raw mode every key comes to read_key() as it's pressed, and
+// nothing is echoed: the program draws the line itself (sh's prompt does).
+
+KEY_CTRL_C :: 0x03
+KEY_UP     :: 0x80 // the arrows have no ASCII code: the kernel gives them these
+KEY_DOWN   :: 0x81
+
+// true: raw, false: cooked. false if this program doesn't own the terminal.
+tty_raw :: proc "contextless" (on: bool) -> bool {
+	return syscall(SYS_TTY_MODE, 1 if on else 0, 0, 0) == 0
+}
+
+// The next key (raw mode only): a character, '\t', '\b', '\n', KEY_CTRL_C,
+// KEY_UP or KEY_DOWN. Waits for one. -1 if the kernel refused.
+read_key :: proc "contextless" () -> int {
+	r := syscall(SYS_READ_KEY, 0, 0, 0)
+	return -1 if r == ERROR else int(r)
+}
+
+// Make `path` this program's current folder: where paths not starting with
+// '/' start. Programs it starts begin there too.
+chdir :: proc "contextless" (path: string) -> fs.Error {
+	_, e := fs_answer(syscall(SYS_CHDIR, u64(uintptr(raw_data(path))), u64(len(path)), 0))
+	return e
+}
+
+// The current folder's path ("/" or "/docs/old"), in buf.
+getcwd :: proc "contextless" (buf: []u8) -> string {
+	r := syscall(SYS_GETCWD, u64(uintptr(raw_data(buf))), u64(len(buf)), 0)
+	if r == ERROR || r > u64(len(buf)) { return "/" }
+	return string(buf[:r])
 }

@@ -1,6 +1,8 @@
 package kernel
 
+import "core:strconv"
 import "core:strings"
+import "kernel:drivers/disk"
 import "kernel:drivers/timer"
 import "lib:elf"
 
@@ -57,12 +59,6 @@ debug_command :: proc(input: string) -> bool {
 		      ticks * 1000 / TICK_HZ, " ms since IRQs were enabled\n")
 		print("  counter frequency: ", timer.frequency(), " Hz (read from CNTFRQ_EL0)\n")
 
-	case "programs":
-		for name in PROGRAM_NAMES {
-			print("  ", name, "  ", len(program_image(name)), " bytes\n")
-		}
-		print("  each one runs at ", uintptr(USER_BASE), ", in its own address space\n")
-
 	case "elf":
 		if len(words) < 2 { print("  usage: elf NAME\n"); break }
 		image := program_image(words[1])
@@ -99,6 +95,19 @@ debug_command :: proc(input: string) -> bool {
 			draw_status()
 		}
 
+	case "disk":
+		// disk               its size
+		// disk read N        the start of block N, as hex and text
+		// disk write N TEXT  TEXT at the start of block N (the rest zeroed)
+		disk_command(words[1:])
+
+	case "fs":
+		if !fs_ready() { print("  no file system on the disk (run #gold[/bin/format])\n"); break }
+		free_blocks, free_inodes := fs_free_counts()
+		sb := fs_sb
+		print("  BFFS: ", sb.block_count, " blocks of 4 KB, data from block ", sb.data_start, "\n")
+		print("  free: ", free_blocks, " blocks (", free_blocks * 4 / 1024, " MB), ", free_inodes, " of ", sb.inode_count, " inodes\n")
+
 	case "bench":
 		freq := timer.frequency()
 		N :: 20_000
@@ -128,4 +137,63 @@ debug_command :: proc(input: string) -> bool {
 		return false
 	}
 	return true
+}
+
+// One block of the disk, for the disk command. A global, not a local: the disk
+// copies it by PHYSICAL address, and a local would be on the kernel stack,
+// which is virtual only (drivers/disk refuses such a buffer).
+@(private="file") disk_buf: [disk.BLOCK_SIZE]u8
+
+@(private="file")
+disk_command :: proc(args: []string) {
+	if !disk.present() { print("  no disk\n"); return }
+	if len(args) == 0 {
+		print("  ", disk.blocks, " blocks of ", disk.BLOCK_SIZE, " B = ", disk.blocks * disk.BLOCK_SIZE / (1024 * 1024), " MB\n")
+		print("  #muted[disk read N]  #muted[disk write N TEXT]\n")
+		return
+	}
+	n: u64
+	ok := false
+	if len(args) >= 2 { n, ok = strconv.parse_u64(args[1]) }
+	if !ok || n >= disk.blocks { print("  which block? 0 to ", disk.blocks - 1, "\n"); return }
+
+	switch args[0] {
+	case "read":
+		if !disk.read_block(n, disk_buf[:]) { print("  the disk refused\n"); return }
+		// The first 64 bytes: 4 rows of 16, hex then the same bytes as text.
+		for row in 0 ..< 4 {
+			print("  ", Hex(row * 16), "  ")
+			for i in 0 ..< 16 {
+				b := disk_buf[row * 16 + i]
+				print_byte_hex(b)
+				print(" ")
+			}
+			print(" ")
+			for i in 0 ..< 16 {
+				b := disk_buf[row * 16 + i]
+				c := [1]u8{b if b >= 0x20 && b < 0x7f else '.'}
+				print(string(c[:]))
+			}
+			print("\n")
+		}
+	case "write":
+		if len(args) < 3 { print("  disk write N TEXT\n"); return }
+		disk_buf = {}
+		text := strings.join(args[2:], " ")
+		defer delete(text)
+		copy(disk_buf[:], text)
+		ok := disk.write_block(n, disk_buf[:])
+		fs_forget() // a raw write: the file system's cache may be stale now
+		if !ok { print("  the disk refused\n"); return }
+		print("  wrote ", len(text), " bytes to block ", n, "\n")
+	case:
+		print("  disk, disk read N, disk write N TEXT\n")
+	}
+}
+
+@(private="file")
+print_byte_hex :: proc(b: u8) {
+	digits := "0123456789abcdef"
+	s := [2]u8{digits[b >> 4], digits[b & 15]}
+	print(string(s[:]))
 }

@@ -49,14 +49,19 @@ begin_init :: proc "contextless" (dev: uintptr) -> bool {
 	return read(dev, REG_STATUS) & FEATURES_OK != 0 // did the device accept?
 }
 
-// Set up queue `index`. The caller has filled q.desc in (each buffer's
-// address, length and flags); this gives every buffer to the device.
-setup_queue :: proc "contextless" (dev: uintptr, index: u32, q: ^Queue) -> bool {
+// Set up queue `index`. give_all: the caller has filled q.desc in (each
+// buffer's address, length and flags) and every buffer goes to the device
+// now; that's how a device that SENDS us things (the keyboard) gets its
+// buffers. A device we send requests to (the disk) starts with none, and gets
+// each request with offer().
+setup_queue :: proc "contextless" (dev: uintptr, index: u32, q: ^Queue, give_all := true) -> bool {
 	write(dev, REG_QUEUE_SEL, index)
 	if read(dev, REG_QUEUE_NUM_MAX) < QUEUE_SIZE { return false }
 	write(dev, REG_QUEUE_NUM, QUEUE_SIZE)
-	for i in 0 ..< QUEUE_SIZE { q.avail.ring[i] = u16(i) }
-	q.avail.idx = QUEUE_SIZE
+	if give_all {
+		for i in 0 ..< QUEUE_SIZE { q.avail.ring[i] = u16(i) }
+		q.avail.idx = QUEUE_SIZE
+	}
 	write_addr(dev, REG_QUEUE_DESC, &q.desc)
 	write_addr(dev, REG_QUEUE_AVAIL, &q.avail)
 	write_addr(dev, REG_QUEUE_USED, &q.used)
@@ -81,8 +86,9 @@ next_used :: proc "contextless" (q: ^Queue) -> (id: u32, ok: bool) {
 	return id, true
 }
 
-// Hand buffer `id` back to the device so it can be filled again.
-give_back :: proc "contextless" (dev: uintptr, index: u32, q: ^Queue, id: u32) {
+// Hand buffer `id` to the device: a keyboard buffer to fill again, or the
+// first descriptor of a new disk request.
+offer :: proc "contextless" (dev: uintptr, index: u32, q: ^Queue, id: u32) {
 	q.avail.ring[q.avail.idx % QUEUE_SIZE] = u16(id)
 	intrinsics.atomic_thread_fence(.Seq_Cst) // write the ring entry before the idx
 	intrinsics.volatile_store(&q.avail.idx, q.avail.idx + 1)

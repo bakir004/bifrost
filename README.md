@@ -48,17 +48,20 @@ hardware: every system call crosses it, from user mode (EL0) into the kernel
 - **Memory limits per program**: each has 1 GB of virtual address space (code
   and heap at the bottom, its stack at the top, nothing mapped in between, so
   the gap costs nothing). Its heap may grow to its **heap limit**, 4 MB unless
-  it was started with another (`NAME heap=8M`, or `std.spawn(name,
+  it was started with another (`/bin/NAME heap=8M`, or `std.spawn(name,
   heap_limit = ...)`). The page pool also keeps 1 MB that no heap can take,
   so the kernel can always build page tables and start the shell.
 - **A shell in user space**: `sh` is an ordinary program, with no more rights
   than any other. It reads lines with `read` and runs programs with `spawn` and
   `wait`. The kernel keeps only the terminal part (a *tty*): line editing and
   echo, which programs get the keyboard, and Ctrl+C. It starts `sh` at boot and
-  starts a new one if it ever ends, like Unix's `init`.
-- **Jobs**: `NAME` runs a program in the foreground (it gets the keyboard,
-  Ctrl+C ends it and its children), `NAME &` in the background, and
-  `NAME heap=SIZE` with its own heap limit.
+  starts a new one if it ever ends, like Unix's `init`. At its prompt, sh
+  switches the terminal to *raw* mode (every key comes to it as pressed, via
+  `read_key`) and edits the line itself: Up/Down for history, Tab to
+  complete file and folder names, as bash does with readline.
+- **Jobs**: a program runs by its path, `./NAME` or `/bin/NAME`, in the
+  foreground (it gets the keyboard, Ctrl+C ends it and its children), with
+  `&` in the background, and with `heap=SIZE` with its own heap limit.
 - **Programs get a standard library** (`programs/std`): `std.print`,
   `std.printf("count = {}\n", n)`, a heap allocator for `make` / `append`, and
   Odin's bounds-check messages routed to the kernel.
@@ -186,10 +189,12 @@ needed: the font and the programs are inside the kernel image.
 
 ```
 bf> help                 the list of commands
-bf> programs             the user programs
-bf> ask                  run one in the foreground: it gets your typing, Ctrl+C ends it
-bf> counter &            run one in the background: the prompt comes back at once
-bf> heap heap=8M         run one with up to 8 MB of heap (default 4M)
+bf> help fs              the file commands (cd, ls, cat, write, mkdir, rm, ...)
+bf> ls /bin              the user programs (files on the disk: format it first)
+bf> /bin/ask             run one in the foreground: it gets your typing, Ctrl+C ends it
+bf> cd /bin              ...or from its folder:
+bf> ./counter &          run one in the background: the prompt comes back at once
+bf> ./heap heap=8M       run one with up to 8 MB of heap (default 4M)
 bf> tasks                what's running
 bf> kill 4               end task 4
 bf> mem                  the kernel heap's free list and free pages
@@ -199,8 +204,8 @@ bf> exit                 end the shell: the kernel starts a new one
 ```
 
 The shell (`programs/sh`) is a user program. Its own commands are built in;
-`tasks`, `mem`, `memtest`, `uptime`, `programs`, `elf`, `spawn`, `bench` and
-`demo` look inside the kernel, so the shell passes them on with the `debug`
+`tasks`, `mem`, `memtest`, `uptime`, `elf`, `spawn`, `bench`, `demo`, `disk`
+and `fs` look inside the kernel, so the shell passes them on with the `debug`
 system call and the kernel prints the answer (`kernel/debug.odin`).
 
 The user programs are small demos and tests:
@@ -209,7 +214,7 @@ The user programs are small demos and tests:
 |---|---|
 | `hello` | system calls; three bad requests the kernel refuses |
 | `counter` | a global variable: two copies running at once each have their own |
-| `heap` | `make` / `append` on the program's own heap, freed memory being reused, then grows until its heap limit (try `heap heap=8M`) |
+| `heap` | `make` / `append` on the program's own heap, freed memory being reused, then grows until its heap limit (try `/bin/heap heap=8M`) |
 | `spin` | an endless loop that still can't take over the CPU |
 | `crashme` | reads kernel memory: a permission fault ends it |
 | `peek` | reads unmapped memory in its own address space: a translation fault |
@@ -219,7 +224,40 @@ The user programs are small demos and tests:
 | `selfmod` | tries to overwrite its own code, which is mapped read + execute only |
 | `family` | spawns children (`child`, `crashme`, ...) and waits for their exit codes |
 | `child` | started by `family`: reads a line, exits with code 7 |
+| `format` | puts an empty file system on the disk (asks `[y]es / [n]o` first, with `read`) |
+| `fstest` | writes a 5 MB file (direct, single and double pointers), reads it back, removes it |
 | `sh` | the shell itself |
+
+## The disk
+
+`make run` attaches `build/disk.img` (32 MB, kept between runs) as a virtio
+disk. `format` puts an empty Bifrost file system (BFFS, `lib/fs`) on it:
+
+![disk layout](docs/disk-layout.png)
+
+A superblock says where everything is; two bitmaps say which inodes and
+blocks are taken; an inode is a file without its name (type, size, and which
+blocks hold its bytes, like a page table for the file); a folder is a file of
+(name, inode) entries. `python3 tools/disk-map.py build/disk.img` redraws the
+picture from a formatted disk image.
+
+The kernel mounts the file system at boot (`kernel/fs_*.odin`): a 16-block
+write-through cache, the bitmaps, inodes, `block_of` (file block → disk block
+through the direct / single / double pointers), folders and paths. Programs
+use it through file descriptors: `open`, `read`, `write`, `close`, `readdir`,
+`mkdir`, `remove`; a failed call returns `-code` (`fs.Error`) so the program
+can say why. In sh: `ls`, `cat`, `write FILE TEXT`, `append`, `mkdir`, `rm`, `cd`,
+`pwd`, and `fs` for the free space.
+
+**Programs are files.** The kernel image still carries every program, like an
+install disc: whenever it mounts the disk it copies any that are missing or
+differ into `/bin`. Running one reads its ELF from the file. In sh, programs
+run only by path: `/bin/hello`, `./hello` (in `/bin`), `../bin/peek`; a bare
+`hello` is "unknown command", so it's always clear which file runs.
+(Programs that start others by name, like `family` starting `child`, get
+`/bin/NAME`.) Each program has a current folder (`cd`), and programs
+it starts begin there. On a blank disk the built-in copies run, so `sh` and
+`format` work before there's a file system.
 
 ## How it's organized
 

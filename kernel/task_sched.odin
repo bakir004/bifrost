@@ -42,6 +42,8 @@ Task :: struct {
 	hung_up:     bool, // its shell ended while it ran in the foreground: the console ends it (tty.odin)
 	heap_base:   uintptr, // user programs: where the heap starts (the end of the ELF's segments)
 	heap_max:    uintptr, // ...and where it must stop: heap_base + its heap limit (set at spawn)
+	files:       [MAX_OPEN]Open_File, // its open files: fd 4 + i (fs_syscalls.odin); all closed when it starts
+	cwd:         u32, // its current folder's inode; 0 = the root (fs_programs.odin)
 }
 
 EXIT_KILLED :: 255 // the exit code of a task that crashed, panicked or was killed

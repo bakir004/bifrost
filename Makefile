@@ -19,8 +19,14 @@ else
 CPU := -accel tcg -cpu cortex-a72
 endif
 
+# The disk: a 32 MB file on the Mac that QEMU shows the OS as a virtio disk.
+# Made once (all zeros) and then KEPT: what the OS writes stays there between
+# runs. `make clean` deletes it along with the rest of build/.
+DISK ?= $(BUILD)/disk.img
+# (DISK must come before QEMU: := fills in variables right here, once.)
 QEMU := qemu-system-aarch64 -name Bifrost -machine virt,gic-version=3 $(CPU) -m 128M -serial stdio -device ramfb \
-        -global virtio-mmio.force-legacy=false -device virtio-keyboard-device
+        -global virtio-mmio.force-legacy=false -device virtio-keyboard-device \
+        -drive file=$(DISK),if=none,format=raw,id=disk -device virtio-blk-device,drive=disk
 
 .PHONY: all run debug clean test
 
@@ -41,7 +47,7 @@ all: $(KERNEL)
 USER_BASE := 0x100000000
 POOL_BASE := 0x41400000
 POOL_SIZE := 0x6C00000
-PROGRAMS  := hello crashme sneaky spin counter peek heap oob ask selfmod child family sh
+PROGRAMS  := hello crashme sneaky spin counter peek heap oob ask selfmod child family format fstest sh
 
 OBJCOPY ?= $(shell command -v llvm-objcopy || echo /opt/homebrew/opt/llvm/bin/llvm-objcopy)
 POOL_SYMS := --defsym=POOL_BASE=$(POOL_BASE) --defsym=POOL_SIZE=$(POOL_SIZE)
@@ -95,11 +101,14 @@ $(KERNEL): $(ASM_OBJS) $(BUILD)/odin/.stamp linker.ld
 # the serial port.
 FOCUS_QEMU := tools/focus-qemu.sh &
 
-run: $(KERNEL)
+$(DISK): | $(BUILD)
+	dd if=/dev/zero of=$@ bs=1048576 count=0 seek=32 2>/dev/null  # 32 MB, all zeros
+
+run: $(KERNEL) $(DISK)
 	$(FOCUS_QEMU) $(QEMU) -kernel $(KERNEL)
 
 # Starts paused, waiting for a debugger on :1234 (see README)
-debug: $(KERNEL)
+debug: $(KERNEL) $(DISK)
 	$(QEMU) -kernel $(KERNEL) -s -S
 
 $(BUILD):

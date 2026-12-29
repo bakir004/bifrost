@@ -15,6 +15,13 @@ import "kernel:arch"
 //   - Ctrl+C: ends the foreground job's programs, never the shell itself
 //   - keeping a shell alive: if sh ends, the console task starts a new one
 //     (the job of `init` on Unix)
+//
+// Two modes, as on Unix terminals:
+//   COOKED (normal): the kernel edits the line, and read() gets it whole.
+//   RAW: every key goes to the program as it's pressed, unechoed, Tab and
+//        arrows included (read_key). The program echoes and edits itself:
+//        sh does this at its prompt for history and Tab completion, the way
+//        bash uses readline. Ctrl+C is then just a key too.
 // =============================================================================
 
 LINE_MAX :: 256
@@ -24,6 +31,10 @@ need_shell := true       // the console task should start a shell (at boot, and 
 input_line: [LINE_MAX]u8 // the line being typed
 input_len: int
 input_ready: bool        // Enter was pressed: the line is complete, a reader may take it
+
+raw_mode: bool                // keys go to read_key one by one (set by the foreground job)
+raw_keys: [64]u8              // keys pressed but not read yet: a ring
+raw_head, raw_tail: int       // read at head, write at tail; equal = empty
 
 STATE_NAMES := [Task_State]string{
 	.Ready = "ready   ", .Running = "running ", .Sleeping = "sleeping", .Blocked = "blocked ", .Zombie = "zombie  ", .Done = "done    ",
@@ -38,7 +49,7 @@ start_shell :: proc() {
 	if image == nil { print("#love[no shell program (sh) in this kernel]\n"); return }
 	flags := arch.irq_save()
 	slot, err := task_create_user("sh", IRIS, image)
-	if slot >= 0 { foreground = slot; input_len, input_ready = 0, false }
+	if slot >= 0 { foreground = slot; input_len, input_ready = 0, false; set_raw(false) }
 	arch.irq_restore(flags)
 	if slot < 0 { print("#love[can't start the shell:] ", err, " (press a key to try again)\n") }
 }
@@ -48,6 +59,7 @@ start_shell :: proc() {
 foreground_ended :: proc "contextless" (n: int) {
 	if n != foreground { return }
 	foreground, input_len, input_ready = -1, 0, false
+	set_raw(false) // the next shell starts with a normal terminal
 	need_shell = true
 	if tasks[CONSOLE_TASK].state == .Blocked { tasks[CONSOLE_TASK].state = .Ready }
 }
@@ -69,6 +81,17 @@ hang_up_old_job :: proc() {
 tty_key :: proc(c: u8) {
 	if foreground < 0 { // no shell right now (it couldn't start): any key retries
 		need_shell = true
+		return
+	}
+	if raw_mode {
+		// Raw: no editing, no echo, no Ctrl+C handling: just queue it.
+		flags := arch.irq_save()
+		if (raw_tail + 1) % len(raw_keys) != raw_head { // full: drop the key
+			raw_keys[raw_tail] = c
+			raw_tail = (raw_tail + 1) % len(raw_keys)
+		}
+		arch.irq_restore(flags)
+		wake_readers()
 		return
 	}
 	if input_ready && c != CTRL_C { return } // nobody has taken the last line yet
@@ -114,9 +137,46 @@ deliver_line :: proc(s: string) {
 // again.)
 finish_line :: proc() {
 	input_ready = true
+	wake_readers()
+}
+
+@(private="file")
+wake_readers :: proc() {
 	flags := arch.irq_save()
 	for i in 0 ..< task_count {
 		if i != CONSOLE_TASK && tasks[i].state == .Blocked && in_foreground(i) { tasks[i].state = .Ready }
 	}
 	arch.irq_restore(flags)
+}
+
+// Switch modes. Whatever was half-typed or queued in the old mode is dropped:
+// it was echoed (or not) under the old rules.
+set_raw :: proc "contextless" (on: bool) {
+	raw_mode = on
+	raw_head, raw_tail = 0, 0
+	input_len, input_ready = 0, false
+}
+
+// tty_mode(raw): 1 = raw, 0 = cooked. Only the foreground job may change the
+// terminal it's using.
+sys_tty_mode :: proc "contextless" (raw: u64) -> u64 {
+	if !in_foreground(current) { return SYS_ERROR }
+	set_raw(raw != 0)
+	return 0
+}
+
+// read_key() -> the next key in raw mode: a character, '\t', '\b', '\n',
+// CTRL_C, or KEY_UP_CH / KEY_DOWN_CH (tty_keys.odin). Blocks until there is
+// one, with the same trick as sys_read: run the svc again once woken.
+sys_read_key :: proc "contextless" (sp: uintptr) -> uintptr {
+	f := (^arch.Trap_Frame)(sp)
+	if !raw_mode || !in_foreground(current) { f.x[0] = SYS_ERROR; return sp }
+	if raw_head != raw_tail {
+		f.x[0] = u64(raw_keys[raw_head])
+		raw_head = (raw_head + 1) % len(raw_keys)
+		return sp
+	}
+	f.elr -= 4 // not yet: wait, then make the same call again
+	tasks[current].state = .Blocked
+	return schedule(sp, pick_next())
 }

@@ -32,11 +32,15 @@ foreign {
 	@(link_name = "prog_child_end")     child_end:     u8
 	@(link_name = "prog_family_start")  family_start:  u8
 	@(link_name = "prog_family_end")    family_end:    u8
+	@(link_name = "prog_format_start")  format_start:  u8
+	@(link_name = "prog_format_end")    format_end:    u8
+	@(link_name = "prog_fstest_start")  fstest_start:  u8
+	@(link_name = "prog_fstest_end")    fstest_end:    u8
 	@(link_name = "prog_sh_start")      sh_start:      u8
 	@(link_name = "prog_sh_end")        sh_end:        u8
 }
 
-PROGRAM_NAMES := [?]string{"hello", "crashme", "sneaky", "spin", "counter", "peek", "heap", "oob", "ask", "selfmod", "child", "family", "sh"}
+PROGRAM_NAMES := [?]string{"hello", "crashme", "sneaky", "spin", "counter", "peek", "heap", "oob", "ask", "selfmod", "child", "family", "format", "fstest", "sh"}
 
 // The bytes of program `name` (empty if there's no such program).
 program_image :: proc "contextless" (name: string) -> []u8 {
@@ -56,6 +60,8 @@ program_image :: proc "contextless" (name: string) -> []u8 {
 	case "selfmod": return bytes(&selfmod_start, &selfmod_end)
 	case "child":   return bytes(&child_start,   &child_end)
 	case "family":  return bytes(&family_start,  &family_end)
+	case "format":  return bytes(&format_start,  &format_end)
+	case "fstest":  return bytes(&fstest_start,  &fstest_end)
 	case "sh":      return bytes(&sh_start,      &sh_end)
 	}
 	return nil
