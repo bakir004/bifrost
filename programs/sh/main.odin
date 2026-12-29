@@ -20,6 +20,7 @@ HELP :: `  #gold[help]          this list
   #gold[NAME]          run program NAME and wait for it (#gold[programs] lists them); Ctrl+C ends it
   #gold[run] NAME      the same
   #gold[NAME &]        run it in the background: the prompt comes back at once
+  #gold[NAME heap=8M]  give it up to 8 MB of heap (default 4M; K and M work; with & too)
   #gold[kill] N        end task N (#gold[tasks] shows the numbers)
   #gold[echo] TEXT     print TEXT (colors: #NAME[text] or #RRGGBB[text])
   #gold[sleep] MS      sleep, and measure how long it really took
@@ -69,8 +70,9 @@ run_line :: proc "contextless" (line: string) {
 		std.write("\n")
 
 	case "run":
-		if n < 2 { std.write("  usage: run NAME [&]\n"); return }
-		start(w[1], n >= 3 && w[2] == "&")
+		if n < 2 { std.write("  usage: run NAME [heap=SIZE] [&]\n"); return }
+		background, heap, ok := parse_options(w[2:])
+		if ok { start(w[1], background, heap) }
 
 	case "kill", "end":
 		if n < 2 { std.write("  usage: kill N   (N from tasks)\n"); return }
@@ -101,7 +103,13 @@ run_line :: proc "contextless" (line: string) {
 
 	case:
 		// Not a command: maybe a program's name.
-		if !start(w[0], n >= 2 && w[1] == "&", quiet = true) {
+		background, heap, ok := parse_options(w[1:])
+		if !ok { return }
+		// A bare word that isn't a program is just a typo: say "unknown command".
+		// With options after it, it was clearly meant as a program: say why
+		// it couldn't start.
+		if !start(w[0], background, heap, quiet = n == 1) {
+			if n > 1 { return }
 			// What the user typed goes out plain (write, not write_styled), so
 			// markup in it can't recolor the rest of the screen.
 			std.write("unknown command: ")
@@ -113,10 +121,10 @@ run_line :: proc "contextless" (line: string) {
 
 // Start program `name`: in the foreground, waiting until it ends, or in the
 // background (detached) and return at once. False if it couldn't start.
-start :: proc "contextless" (name: string, background: bool, quiet := false) -> bool {
-	id := std.spawn(name, detached = background)
+start :: proc "contextless" (name: string, background: bool, heap: int, quiet := false) -> bool {
+	id := std.spawn(name, detached = background, heap_limit = heap)
 	if id < 0 {
-		if !quiet { std.printf("  can't start {} (no such program, or no free task slot)\n", name) }
+		if !quiet { std.printf("  can't start {} (no such program, no free task slot, or heap limit too big)\n", name) }
 		return false
 	}
 	if background {
@@ -153,6 +161,37 @@ rest_after :: proc "contextless" (line, word: string) -> string {
 	j := len(line)
 	for j > i && line[j - 1] == ' ' { j -= 1 }
 	return line[i:j]
+}
+
+// What comes after a program's name: "&" (run in the background) and
+// "heap=SIZE" (its heap limit; SIZE like 512K, 8M or 100000). heap 0 = default.
+parse_options :: proc "contextless" (words: []string) -> (background: bool, heap: int, ok: bool) {
+	for word in words {
+		switch {
+		case word == "&":
+			background = true
+		case len(word) > 5 && word[:5] == "heap=":
+			heap, ok = parse_size(word[5:])
+			if !ok || heap == 0 { std.printf("  bad size: {} (like heap=512K or heap=8M)\n", word[5:]); return false, 0, false }
+		case:
+			std.printf("  unknown option: {} (try & or heap=SIZE)\n", word)
+			return false, 0, false
+		}
+	}
+	return background, heap, true
+}
+
+// "512K" -> 524288, "8M" -> 8388608, "100000" -> 100000.
+parse_size :: proc "contextless" (s: string) -> (n: int, ok: bool) {
+	if len(s) == 0 { return 0, false }
+	unit := 1
+	switch s[len(s) - 1] {
+	case 'K', 'k': unit = 1024
+	case 'M', 'm': unit = 1024 * 1024
+	}
+	digits := s[:len(s) - 1] if unit != 1 else s
+	n = parse_int(digits) or_return
+	return n * unit, true
 }
 
 parse_int :: proc "contextless" (s: string) -> (n: int, ok: bool) {

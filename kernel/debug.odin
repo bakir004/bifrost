@@ -42,6 +42,9 @@ debug_command :: proc(input: string) -> bool {
 			print("  state ", STATE_NAMES[t.state])
 			print("  switched to ", t.switches, "x")
 			print("  cpu ", t.run_ticks * 1000 / TICK_HZ, " ms")
+			if t.table != nil {
+				print("  heap ", int(t.brk - t.heap_base) / 1024, " / ", int(t.heap_max - t.heap_base) / 1024, " KB")
+			}
 			if i != current { print("  frame at ", t.sp) }
 			print("\n")
 		}
@@ -82,9 +85,14 @@ debug_command :: proc(input: string) -> bool {
 	case "spawn":
 		// Another clock task, inside the kernel (kernel tasks aren't programs).
 		n := task_free_slot()
-		if n < 0 { print("  can't: already ", MAX_TASKS, " tasks (#gold[kill] one first)\n"); break }
-		buf: [6]u8 = {'c', 'l', 'o', 'c', 'k', '0' + u8(n)}
-		name := string(buf[:]) // task_create keeps its own copy
+		if n < 0 { print("  can't: no task slot or no memory for its stack\n"); break }
+		// "clock" + the slot number in decimal (any size: there can be 8192)
+		buf: [16]u8 = {0 = 'c', 1 = 'l', 2 = 'o', 3 = 'c', 4 = 'k'}
+		digits: [8]u8
+		d, v := 0, n
+		for { digits[d] = '0' + u8(v % 10); d += 1; v /= 10; if v == 0 { break } }
+		for i in 0 ..< d { buf[5 + i] = digits[d - 1 - i] }
+		name := string(buf[:5 + d]) // task_create keeps its own copy
 		colors := [?]u32{FOAM, ROSE, LOVE, PINE, IRIS, GOLD}
 		if task_create(name, colors[n % len(colors)], stopwatch_task) >= 0 {
 			print("  started task ", n, ": ", name, "\n")

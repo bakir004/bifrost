@@ -19,14 +19,20 @@ import "kernel:arch"
 //   its own virtual memory:
 //     USER_BASE                  code (R X), constants (R), globals (R W): the
 //                                ELF's segments (user_elf.odin), page-aligned
-//     ...                        the heap, from the end of the last segment
+//     ...                        the heap, from the end of the last segment, up
+//                                to the program's own limit (Task.heap_max,
+//                                4 MB unless spawn asked for another size)
 //     ... unmapped gap ...       touching it faults (also catches stack overflow)
 //     USER_STACK_TOP - 16 KB     the stack, growing down
-//     USER_STACK_TOP
+//     USER_STACK_TOP             = USER_BASE + 1 GB
+//
+// The gap costs nothing: no tables exist for addresses nobody maps. A program
+// uses 2 level-3 tables (one for code + heap, one for the stack), and more
+// only if its heap crosses a 2 MB boundary.
 // =============================================================================
 
 USER_BASE        :: #config(USER_BASE, 0x1_0000_0000) // from the Makefile: programs are linked there
-USER_STACK_TOP   :: USER_BASE + 1 * arch.MB
+USER_STACK_TOP   :: USER_BASE + 1 * arch.GB
 USER_STACK_PAGES :: 4
 USER_STACK_BOTTOM :: USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE
 // The heap grows up from the end of the program's last segment; it must stop one
@@ -34,12 +40,25 @@ USER_STACK_BOTTOM :: USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE
 // a stack overflow hits it and faults instead of overwriting heap data).
 USER_HEAP_LIMIT  :: USER_STACK_BOTTOM - PAGE_SIZE
 
+// Level-1 entries 0, 1 and 2 are the kernel's (devices, RAM, kernel stacks),
+// copied into every program's table. A program's own memory starts here.
+FIRST_USER_ENTRY :: 3
+#assert(USER_BASE >> 30 >= FIRST_USER_ENTRY)
+
+// How big a program's heap may get, unless its spawn asked for another size.
+HEAP_DEFAULT_LIMIT :: 4 * arch.MB
+
+// Pool pages a program's heap may never take: whatever programs allocate, the
+// kernel can still build page tables and start programs (the shell!).
+POOL_RESERVE_PAGES :: 256 // 1 MB
+
 // Grow the current program's heap so it reaches `new_end`: map fresh pages
 // from `t.brk_mapped` (the end of what's mapped already) up to there.
 // Pages come zeroed from page_alloc. If the pool runs out halfway, the pages
 // mapped so far stay mapped and counted, so the next attempt reuses them.
 heap_grow :: proc "contextless" (t: ^Task, new_end: uintptr) -> bool {
 	for t.brk_mapped < new_end {
+		if free_count <= POOL_RESERVE_PAGES { return false } // the rest is the kernel's reserve
 		page := page_alloc()
 		if page == 0 { return false }
 		if !map_page(t.table, t.brk_mapped, page, arch.AP_EL0 | arch.PXN | arch.UXN) {
@@ -61,6 +80,7 @@ new_address_space :: proc() -> ^arch.Page_Table {
 	if t == nil { return nil }
 	t.entries[0] = arch.level1.entries[0] // devices
 	t.entries[1] = arch.level1.entries[1] // RAM: the very same level-2 table as the kernel's
+	t.entries[2] = arch.level1.entries[2] // the kernel stacks: the very same tables too
 	return t
 }
 
@@ -88,7 +108,7 @@ next_table :: proc "contextless" (t: ^arch.Page_Table, i: uintptr) -> (^arch.Pag
 // under the user part, and the top table itself. Entries 0 and 1 are the
 // kernel's (shared), so they're left alone. Never call it on the active table.
 free_address_space :: proc "contextless" (top: ^arch.Page_Table) {
-	for i in 2 ..< 512 {
+	for i in FIRST_USER_ENTRY ..< 512 { // never 0-2: those are the KERNEL's tables, shared
 		if top.entries[i] & arch.VALID == 0 { continue }
 		l2 := (^arch.Page_Table)(uintptr(top.entries[i] & arch.ADDR_MASK))
 		for j in 0 ..< 512 {

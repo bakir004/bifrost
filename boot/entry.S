@@ -13,8 +13,11 @@ _start:
     and     x0, x0, #0xFF
     cbnz    x0, park
 
-    // Set up a stack (defined in linker.ld).
-    ldr     x0, =__stack_top
+    // A stack for the first steps: the crash stack (16 KB, in .bss, below).
+    // The real boot stack lives at 0x8000_xxxx, an address that only works
+    // once the MMU is on, so it can't be used yet.
+    adrp    x0, crash_stack_top
+    add     x0, x0, :lo12:crash_stack_top
     mov     sp, x0
 
     // Allow floating point / SIMD (Odin code may use these registers).
@@ -35,7 +38,17 @@ _start:
     msr     vbar_el1, x0
     isb
 
-    bl      kmain           // jump into Odin
+    // Build the page tables and turn the MMU on (kernel/arch/mmu.odin).
+    // Odin code, but tiny: it runs with the MMU off, where unaligned
+    // accesses fault and SIMD stores to RAM may too.
+    bl      mmu_init
+
+    // Now the boot stack's address works: switch to it. Nothing on the crash
+    // stack is needed any more (mmu_init has returned), so the switch loses
+    // nothing, and the crash stack is free again for its real job.
+    ldr     x0, =0x80020000 // arch.BOOT_STACK_TOP: the top of slot 0 of the stack area
+    mov     sp, x0
+    bl      kmain           // jump into Odin, on the boot stack
 
 park:
     wfe
@@ -67,7 +80,19 @@ vectors:
     ventry 2
     ventry 3
     .balign 0x80            // slot 4: synchronous, while the kernel is running (svc or crash)
-    b       sync_entry
+    // A kernel task's `svc` goes to sync_entry as usual. Anything else here is
+    // a kernel fault, and it may be BECAUSE sp ran into the boot stack's
+    // guard: pushing a trap frame there would fault again, forever. So
+    // faults leave the current stack first (kernel_fault). x0 is borrowed
+    // through TPIDR_EL1 (a scratch register the kernel doesn't otherwise use)
+    // to read the exception class without touching memory.
+    msr     tpidr_el1, x0
+    mrs     x0, esr_el1
+    lsr     x0, x0, #26     // ESR bits 31..26: the exception class
+    cmp     x0, #0x15       // 0x15: svc from AArch64
+    mrs     x0, tpidr_el1   // x0 back (mrs leaves the flags alone)
+    b.eq    sync_entry
+    b       kernel_fault
     .balign 0x80            // slot 5: an IRQ while the kernel is running
     b       irq_entry
     ventry 6
@@ -84,14 +109,35 @@ vectors:
     ventry 15
 
 // Gather the registers that explain the exception and hand them to Odin:
-//   exception_handler(slot, esr, far, elr)
+//   exception_handler(slot, esr, far, elr, sp)
 exception_entry:
+    mov     x4, sp          // the stack pointer when it happened
+report:
     mrs     x1, esr_el1     // why it happened
     mrs     x2, far_el1     // the address being accessed (for memory faults)
     mrs     x3, elr_el1     // the instruction that caused it
     bl      exception_handler
 1:  wfe                     // the handler doesn't return, but just in case
     b       1b
+
+// A fault in kernel code (slot 4, not an svc). Switch to crash_stack before
+// calling anything: the old sp may be inside the boot stack's guard, where
+// every push faults. The crash is fatal, so nothing needs saving; the old sp
+// goes to the report, which uses it to say "stack overflow".
+kernel_fault:
+    mov     x4, sp
+    adrp    x0, crash_stack_top
+    add     x0, x0, :lo12:crash_stack_top
+    mov     sp, x0
+    mov     x0, #4
+    b       report
+
+.section .bss
+.balign 16
+crash_stack:
+    .space  16384
+crash_stack_top:
+.section .text
 
 // ---------------------------------------------------------------------------
 // The trap frame: save_frame / restore_frame, used by irq_entry and sync_entry.

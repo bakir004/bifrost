@@ -26,8 +26,15 @@ hardware: every system call crosses it, from user mode (EL0) into the kernel
 - **Memory**:
   - a kernel heap with a first-fit, address-sorted, merging free-list allocator
     behind Odin's `make` / `new` / `free`
-  - a 4 KB page allocator for the last 16 MB of RAM
+  - a 4 KB page allocator for the page pool: the last 108 MB of RAM (the
+    kernel heap gets ~10 MB: it only holds Tasks, names and lists)
   - the MMU on, with caches and per-page permissions
+  - virtually mapped kernel stacks: each task's stack sits in its own 128 KB
+    slot of a stack area at `0x8000_0000`, with a hole below it that costs
+    no RAM. An overflow faults and is reported as one, and the build refuses
+    stack frames big enough to jump over a hole
+  - no fixed task limit: the task list grows in the kernel heap (up to 8192
+    tasks, one stack slot each)
 - **User programs**: ELF files, loaded segment by segment with each segment's
   own permissions (code read + execute, constants read only, data read +
   write), after checking every field of the file. They run at EL0 in their
@@ -38,13 +45,20 @@ hardware: every system call crosses it, from user mode (EL0) into the kernel
   (a kernel diagnostic) and `panic`. A program that crashes,
   reads kernel memory, writes its own code or tries a privileged instruction is
   ended; everything else keeps running.
+- **Memory limits per program**: each has 1 GB of virtual address space (code
+  and heap at the bottom, its stack at the top, nothing mapped in between, so
+  the gap costs nothing). Its heap may grow to its **heap limit**, 4 MB unless
+  it was started with another (`NAME heap=8M`, or `std.spawn(name,
+  heap_limit = ...)`). The page pool also keeps 1 MB that no heap can take,
+  so the kernel can always build page tables and start the shell.
 - **A shell in user space**: `sh` is an ordinary program, with no more rights
   than any other. It reads lines with `read` and runs programs with `spawn` and
   `wait`. The kernel keeps only the terminal part (a *tty*): line editing and
   echo, which programs get the keyboard, and Ctrl+C. It starts `sh` at boot and
   starts a new one if it ever ends, like Unix's `init`.
 - **Jobs**: `NAME` runs a program in the foreground (it gets the keyboard,
-  Ctrl+C ends it and its children), `NAME &` in the background.
+  Ctrl+C ends it and its children), `NAME &` in the background, and
+  `NAME heap=SIZE` with its own heap limit.
 - **Programs get a standard library** (`programs/std`): `std.print`,
   `std.printf("count = {}\n", n)`, a heap allocator for `make` / `append`, and
   Odin's bounds-check messages routed to the kernel.
@@ -175,6 +189,7 @@ bf> help                 the list of commands
 bf> programs             the user programs
 bf> ask                  run one in the foreground: it gets your typing, Ctrl+C ends it
 bf> counter &            run one in the background: the prompt comes back at once
+bf> heap heap=8M         run one with up to 8 MB of heap (default 4M)
 bf> tasks                what's running
 bf> kill 4               end task 4
 bf> mem                  the kernel heap's free list and free pages
@@ -194,7 +209,7 @@ The user programs are small demos and tests:
 |---|---|
 | `hello` | system calls; three bad requests the kernel refuses |
 | `counter` | a global variable: two copies running at once each have their own |
-| `heap` | `make` / `append` on the program's own heap, freed memory being reused |
+| `heap` | `make` / `append` on the program's own heap, freed memory being reused, then grows until its heap limit (try `heap heap=8M`) |
 | `spin` | an endless loop that still can't take over the CPU |
 | `crashme` | reads kernel memory: a permission fault ends it |
 | `peek` | reads unmapped memory in its own address space: a translation fault |
@@ -231,7 +246,7 @@ lib/         pure packages, shared and tested on the host
 tests/       host tests for lib/: `make test`
 assets/      font.bin, the pre-rendered font
 docs/        the pictures in this README
-tools/       make-font.py, memory-map.py (+ kernelsyms.py), focus-qemu.sh
+tools/       make-font.py, memory-map.py + snapshot-map.py (+ kernelsyms.py), focus-qemu.sh
 linker.ld    the kernel's memory layout
 ```
 
@@ -241,11 +256,52 @@ The kernel image starts at `0x40080000`. Programs live at virtual address
 
 ![memory layout](docs/memory-layout.png)
 
-Left: the whole physical address space. Middle: RAM, with the kernel's
-sections, its heap, and the page pool. Right: one program's virtual memory,
-with its code, its heap growing up (via `sbrk`), a guard page, and its stack
-growing down. `python3 tools/memory-map.py` regenerates the picture from the
-current build (needs matplotlib).
+Left: physical RAM as the kernel sees it: its sections (with the files each
+came from), the boot stack's RAM, the kernel heap, and the page pool. Right: one
+program's virtual memory: its code, its heap growing up (via `sbrk`), a guard
+page, and its stack growing down. `python3 tools/memory-map.py` regenerates the
+picture from the current build (needs matplotlib).
+
+**Kernel stacks are virtually mapped**, like a program's memory. Level-1
+entry 2 of the kernel's table is a 1 GB *stack area* at `0x8000_0000`, cut
+into 128 KB slots: slot *n* belongs to task *n*. Each slot has its stack at the
+top (64 KB for the console, which is the boot stack; 16 KB for every other
+task) and a **hole** below it: addresses with no table entry, so no RAM is
+spent on it. The RAM behind a stack is separate: 4 pool pages per task, mapped
+into its slot the first time the slot is used, and kept for the next task in
+that slot. Every program's table shares the area's tables, so a syscall runs
+on the program's kernel stack without switching tables. Because the boot
+stack's address only works with the MMU on, `_start` turns the MMU on first
+(on the small crash stack) and then calls `kmain` on the boot stack.
+
+An overflow walks into the hole and faults instead of overwriting anything;
+the fault switches to a separate crash stack and the report names the stack
+("task 3's kernel stack (sh)"). After every kernel link,
+`tools/check-frames.py` fails the build if any procedure's stack frame is over
+16 KB, so no frame can jump over a hole.
+
+### A snapshot of the running kernel
+
+![kernel snapshot](docs/kernel-snapshot.png)
+
+The picture above is the *plan*; this one is a real moment. `python3
+tools/snapshot-map.py` boots Bifrost in QEMU, starts a second clock, `spin` and
+`counter`, pauses the machine and saves its RAM. Then it reads that RAM the
+way the kernel would: the task list, every kernel stack in the stack area with
+its saved trap frame and the pool pages behind it, the kernel heap block by
+block (each `Task` is one of its blocks), the kernel's page-table tree with the
+stack area's holes, and each program's own tree, page by page.
+
+![page tables](docs/page-tables.png)
+
+The same dump, as page tables: one box per 4 KB table, one row per entry
+(*virtual range → physical*), level 1 → level 2 → level 3 from left to right,
+with arrows from each entry to the table it points to. Red rows are holes. In
+the bottom half, sh's own tree: its entries `[0]` `[1]` `[2]` point up into the
+kernel's tables, only `[4]` is its own. On the right, physical RAM in address
+order, with the page pool shown page by page and who owns each run of pages;
+every block and page entry has an arrow to the RAM it maps, and neighbouring
+entries that together map one contiguous range share a single arrow.
 
 ### Changing the font or the colors
 

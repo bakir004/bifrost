@@ -30,7 +30,7 @@ timer_start :: proc "contextless" () {
 // Sleep until the hardware counter reaches `deadline`.
 sleep_until :: proc "contextless" (deadline: u64) {
 	flags := arch.irq_save() // no interrupt between these steps
-	t := &tasks[current]
+	t := tasks[current]
 	t.wake_at = deadline
 	t.state = .Sleeping
 	// Make the timer fire NOW: its interrupt sees we're not Running and

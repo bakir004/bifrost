@@ -8,7 +8,8 @@ import "programs:std"
 main :: proc "c" () {
 	context = std.default_context() // heap allocator + error messages through the kernel
 
-	std.printf("heap: starts at {}\n", std.sbrk(0))
+	heap_start := uintptr(std.sbrk(0))
+	std.printf("heap: starts at {}\n", rawptr(heap_start))
 
 	// 1. A dynamic array that grows past several pages. It's the last block in
 	//    the heap, so every time it's full it simply grows in place.
@@ -48,8 +49,16 @@ main :: proc "c" () {
 	n, bytes := std.heap_stats()
 	std.printf("heap: after freeing everything, the free list has {} block(s), {} KB\n", n, bytes / 1024)
 
-	// 4. More than there's room for before the stack: the kernel refuses.
+	// 4. More than its heap limit (4 MB unless started with heap=SIZE): refused.
 	if std.sbrk(64 * 1024 * 1024) == nil {
-		std.printf("heap: asking for 64 MB more was refused (it would run into the stack)\n")
+		std.printf("heap: asking for 64 MB more was refused (over its heap limit)\n")
 	}
+
+	// 5. Find the limit: grow 1 MB at a time until the kernel says no. It
+	//    stops at the heap limit, or earlier if the page pool (108 MB, shared
+	//    by all programs, minus 1 MB kept for the kernel) runs out first.
+	got := 0
+	for std.sbrk(1024 * 1024) != nil { got += 1 }
+	std.printf("heap: grew 1 MB at a time until refused: got {} MB more (heap now {} KB)\n",
+	           got, int(uintptr(std.sbrk(0)) - heap_start) / 1024)
 }

@@ -46,7 +46,7 @@ draw_status :: proc "contextless" () {
 	c := bar_text(0, " bifrost ", STATUS_DARK, STATUS_LABEL)
 	c = bar_text(c, " ", STATUS_DIM, STATUS_BG)
 	for i in 0 ..< task_count {
-		t := &tasks[i]
+		t := tasks[i]
 		if t.state == .Done || t.state == .Zombie { continue } // ended tasks leave the bar
 		fg, bg := STATUS_DIM, STATUS_BG
 		if i == current { fg, bg = STATUS_DARK, t.color } // the running task: a block in its color
@@ -86,7 +86,7 @@ stopwatch_task :: proc "c" () {
 	start := timer.now()        // our own birth time
 	freq := timer.frequency()
 	for secs: u64 = 0; ; secs += 1 {
-		t := &tasks[me]
+		t := tasks[me]
 		t.label = {'0', '0', ':', '0', '0', 0, 0, 0}
 		two_digits(t.label[0:], secs / 60 % 100)
 		two_digits(t.label[3:], secs % 60)

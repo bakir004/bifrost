@@ -22,12 +22,11 @@ CRASH_TEST :: #config(CRASH_TEST, false) // make CRASH_TEST=1 to enable
 
 @(export, link_name = "kmain")
 kmain :: proc "c" () {
-	// 0. Turn on the MMU FIRST, before any other Odin code. The kernel is built
-	//    without strict-align, so the compiler may use unaligned and wide
-	//    (SIMD) accesses anywhere; with the MMU off, all memory is "device"
-	//    memory and such accesses fault. mmu_init itself only writes aligned
-	//    u64 table entries, so it's safe to run with the MMU off.
-	arch.mmu_init()
+	// 0. The MMU is already on: _start ran mmu_init before calling kmain, and
+	//    this code runs on the boot stack at 0x8001_0000..0x8002_0000. (The
+	//    kernel is built without strict-align: the compiler may use unaligned
+	//    and SIMD accesses anywhere, which fault with the MMU off. mmu_init
+	//    only writes aligned u64 table entries, so it's safe to run before.)
 
 	// Time one clear of the 8 MB screen (to the theme's background), now with caches on.
 	t0 := timer.micros()

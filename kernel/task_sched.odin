@@ -40,25 +40,34 @@ Task :: struct {
 	exit_code:   u64, // while Zombie: what it passed to exit (EXIT_KILLED if it didn't exit)
 	waiting_for: int, // while Blocked in wait: which child
 	hung_up:     bool, // its shell ended while it ran in the foreground: the console ends it (tty.odin)
+	heap_base:   uintptr, // user programs: where the heap starts (the end of the ELF's segments)
+	heap_max:    uintptr, // ...and where it must stop: heap_base + its heap limit (set at spawn)
 }
 
 EXIT_KILLED :: 255 // the exit code of a task that crashed, panicked or was killed
 
-MAX_TASKS  :: 8
-STACK_SIZE :: 16 * 1024
+MAX_TASKS  :: arch.KSTACK_SLOTS // 8192: one kernel stack slot each (arch/mmu.odin)
 TIME_SLICE :: 5 // ticks a task may run before the next one's turn (5 = 50 ms)
 CONSOLE_TASK :: 0
 
-tasks:      [MAX_TASKS]Task
-task_count: int
+// Every task, by number. The list grows as tasks are created (in the kernel
+// heap); a finished task's slot is reused. It holds POINTERS: each Task is
+// allocated on its own and never moves, so code may keep a ^Task across a
+// task switch even if the list grows (and moves) meanwhile.
+tasks:      [dynamic]^Task
+task_count: int // how many of `tasks` the scheduler looks at (set after a slot is filled)
 current:    int             // index of the running task
 slice_left: int = TIME_SLICE
 
 // kmain itself becomes task 0, the console: it handles the keyboard and keeps
 // a shell running (tty.odin). It needs no fake frame: the first
 // timer tick that switches away from it saves its real registers.
-tasks_init :: proc "contextless" () {
-	tasks[CONSOLE_TASK] = {name = "console", color = MUTED, state = .Running, parent = -1}
+tasks_init :: proc() {
+	console := new(Task)
+	lo, hi := arch.slot_stack(CONSOLE_TASK) // the boot stack: we're running on it
+	console^ = {name = "console", color = MUTED, state = .Running, parent = -1,
+	            stack = ([^]u8)(rawptr(lo))[:hi - lo]}
+	append(&tasks, console)
 	task_count = 1
 	current = CONSOLE_TASK
 }
@@ -86,13 +95,16 @@ wait_for_key :: proc "contextless" () {
 }
 
 // The slot task_create will use: a finished task's, or a new one at the end.
-// -1 if all MAX_TASKS slots hold live tasks.
+// -1 if all MAX_TASKS (8192) slots hold live tasks.
 task_free_slot :: proc "contextless" () -> int {
 	for i in 1 ..< task_count {
 		if tasks[i].state == .Done { return i }
 	}
 	return task_count if task_count < MAX_TASKS else -1
 }
+
+// A 4 KB page for a kernel stack, or a table of the stack area (0 if none).
+kstack_page :: proc "contextless" () -> uintptr { return page_alloc() }
 
 // Make a new kernel task that starts running `entry` on its first turn.
 // Returns its slot number, or -1 if there's no room.
@@ -105,12 +117,17 @@ task_create :: proc(name: string, color: u32, entry: proc "c" ()) -> int {
 // Start a user program: build its address space from its ELF file, then a task
 // that begins at the ELF's entry point at EL0, with its stack at USER_STACK_TOP. Every program
 // gets the same two addresses; its own page table makes them its own memory.
-task_create_user :: proc(name: string, color: u32, image: []u8, parent := -1) -> (slot: int, err: string) {
+task_create_user :: proc(name: string, color: u32, image: []u8, parent := -1,
+                         heap_limit: uintptr = HEAP_DEFAULT_LIMIT) -> (slot: int, err: string) {
 	table, info, load_err := load_program(image)
 	if table == nil { return -1, load_err }
+	if heap_limit > USER_HEAP_LIMIT - info.brk { // more than the address space has room for
+		free_address_space(table)
+		return -1, "heap limit too big"
+	}
 	slot = task_create_with(name, color, proc "contextless" (frame: ^arch.Trap_Frame, slot: int, data: uintptr) {
 		arch.init_user_frame(frame, data, USER_STACK_TOP) // data = the ELF's entry point
-	}, info.entry, table, info.brk, parent)
+	}, info.entry, table, info.brk, parent, heap_max = info.brk + heap_limit)
 	if slot < 0 { free_address_space(table); return -1, "no free task slot" }
 	return slot, ""
 }
@@ -119,16 +136,34 @@ task_create_user :: proc(name: string, color: u32, image: []u8, parent := -1) ->
 // the first trap frame at the top of that stack.
 task_create_with :: proc(name: string, color: u32,
                          fill: proc "contextless" (frame: ^arch.Trap_Frame, slot: int, data: uintptr),
-                         data: uintptr, table: ^arch.Page_Table = nil, brk: uintptr = 0, parent := -1) -> int {
+                         data: uintptr, table: ^arch.Page_Table = nil, brk: uintptr = 0, parent := -1,
+                         heap_max: uintptr = 0) -> int {
 	slot := task_free_slot()
 	if slot < 0 { return -1 }
-	stack, err := make([]u8, STACK_SIZE)
-	if err != nil { return -1 }
-	task_free_memory(&tasks[slot]) // a task that ended by exiting still has its stack
+	// Its kernel stack: slot n of the stack area, mapped from pool pages the
+	// first time this slot is used (arch/mmu.odin), with a hole below it.
+	stack, ok := arch.kernel_stack(slot, kstack_page)
+	if !ok { return -1 }
+	if slot == len(tasks) {
+		// A new slot at the end. The Task gets its own allocation, so its
+		// address never changes. Appending may MOVE the list; with IRQs
+		// masked the scheduler can't look at it halfway through. It stays
+		// invisible (task_count) until it's filled in below.
+		t := new(Task)
+		if t == nil { return -1 }
+		t.state = .Done
+		flags := arch.irq_save()
+		n := len(tasks)
+		append(&tasks, t)
+		arch.irq_restore(flags)
+		if len(tasks) == n { free(t); return -1 } // out of kernel heap
+	} else {
+		task_free_memory(tasks[slot]) // a task that ended by exiting still has its pages and name
+	}
 
 	// The fake trap frame sits at the very top of the new stack, exactly where
 	// irq_entry would have put it if this task had been interrupted.
-	top := uintptr(raw_data(stack)) + STACK_SIZE
+	top := uintptr(raw_data(stack)) + uintptr(len(stack))
 	frame := (^arch.Trap_Frame)(top - size_of(arch.Trap_Frame))
 	fill(frame, slot, data)
 
@@ -136,12 +171,13 @@ task_create_with :: proc(name: string, color: u32,
 	// it skips .Done slots. So fill the entry in while it's still .Done (or
 	// not yet counted), and only then make it visible. The fences stop the
 	// compiler and CPU from doing these writes in another order.
-	tasks[slot] = {
+	tasks[slot]^ = {
 		name  = strings.clone(name), // the task keeps its name: its own copy
 		color = color, sp = uintptr(frame), stack = stack, state = .Done,
 		table = table, // set BEFORE the task becomes Ready: the scheduler switches to it
 		brk = brk, brk_mapped = brk, // an empty heap: it starts right after the program
 		parent = parent, waiting_for = -1, hung_up = false,
+		heap_base = brk, heap_max = heap_max, // set BEFORE Ready too: its first sbrk checks them
 	}
 	intrinsics.atomic_thread_fence(.Seq_Cst)
 	tasks[slot].state = .Ready
@@ -165,14 +201,14 @@ task_kill :: proc(n: int) -> bool {
 	intrinsics.atomic_thread_fence(.Seq_Cst)
 	// Done: nobody will ask for its exit code, free its memory now. (A Zombie
 	// keeps it until its slot is reused.)
-	if tasks[n].state == .Done { task_free_memory(&tasks[n]) }
+	if tasks[n].state == .Done { task_free_memory(tasks[n]) }
 	if n == clock_slot { clock_slot = -1 } // the uptime clock: draw_status blanks its corner
 	draw_status()
 	return true
 }
 
 task_free_memory :: proc(t: ^Task) {
-	if t.stack != nil { delete(t.stack); t.stack = nil }
+	t.stack = nil // its slot's pages stay mapped, for the next task in the slot
 	if t.table != nil { free_address_space(t.table); t.table = nil } // all its pages back to the pool
 	if t.name != ""   { delete(t.name);  t.name = "" }
 	t.label_len = 0
@@ -188,7 +224,7 @@ reap_tasks :: proc() {
 	flags := arch.irq_save()
 	defer arch.irq_restore(flags)
 	for i in 1 ..< task_count {
-		if i != current && tasks[i].state == .Done { task_free_memory(&tasks[i]) }
+		if i != current && tasks[i].state == .Done { task_free_memory(tasks[i]) }
 	}
 }
 
@@ -211,7 +247,7 @@ task_exit :: proc "c" () {
 //   - If it was the shell (the foreground), the console task starts a new one.
 // Its memory isn't freed here: this may run on its own kernel stack.
 task_ended :: proc "contextless" (n: int, code: u64) {
-	t := &tasks[n]
+	t := tasks[n]
 	t.exit_code = code
 	p := t.parent
 	if p >= 0 && tasks[p].state != .Done && tasks[p].state != .Zombie {
@@ -241,7 +277,7 @@ task_ended :: proc "contextless" (n: int, code: u64) {
 // itself, or something it spawned (or they spawned)? These may read the keyboard.
 in_foreground :: proc "contextless" (n: int) -> bool {
 	i := n
-	for _ in 0 ..< MAX_TASKS { // parent links can't loop, but never trust that blindly
+	for _ in 0 ..< task_count + 1 { // parent links can't loop, but never trust that blindly
 		if i < 0 { return false }
 		if i == foreground { return true }
 		i = tasks[i].parent

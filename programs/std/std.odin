@@ -68,8 +68,12 @@ write_styled :: proc "contextless" (s: string) -> u64 {
 // id, for wait, or -1 if there's no such program or no room.
 // detached: no parent: nobody can wait for it (or must), and it isn't part of
 // the foreground job, so it can't read the keyboard (the shell's `&`).
-spawn :: proc "contextless" (name: string, detached := false) -> int {
-	r := syscall(SYS_SPAWN, u64(uintptr(raw_data(name))), u64(len(name)), 1 if detached else 0)
+// heap_limit: the most heap (sbrk) the program may use, in bytes, rounded up to
+// whole pages; 0 = the kernel's default, 4 MB.
+spawn :: proc "contextless" (name: string, detached := false, heap_limit := 0) -> int {
+	flags := (u64(heap_limit) + 0xfff) &~ 0xfff // whole pages: the low 12 bits are free for flags
+	if detached { flags |= 1 }
+	r := syscall(SYS_SPAWN, u64(uintptr(raw_data(name))), u64(len(name)), flags)
 	return -1 if r == ERROR else int(r)
 }
 

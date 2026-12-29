@@ -6,7 +6,7 @@ import "kernel:arch"
 // =============================================================================
 // The page allocator: hands out and takes back 4 KB physical pages.
 //
-// It manages the page pool, the last 16 MB of RAM (linker.ld). Every page a
+// It manages the page pool, the last 108 MB of RAM (linker.ld). Every page a
 // user program gets, and every page table, comes from here. The kernel heap
 // (mem_heap.odin) is a separate layer for small, odd-sized kernel objects.
 //

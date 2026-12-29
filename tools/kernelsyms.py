@@ -14,12 +14,12 @@ RAM_BASE, RAM_SIZE = 0x4000_0000, 128 << 20
 USER_BASE = 0x1_0000_0000
 PAGE = 4096
 
-TASK_SIZE = 152          # kernel/task_sched.odin: Task
+TASK_SIZE = 168          # kernel/task_sched.odin: Task
 TASK = dict(name=0, color=16, sp=24, stack=32, state=48, switches=56, run_ticks=64,
             wake_at=72, label=80, label_len=88, table=96, brk=104, brk_mapped=112,
-            parent=120, exit_code=128, waiting_for=136, hung_up=144)
+            parent=120, exit_code=128, waiting_for=136, hung_up=144, heap_base=152, heap_max=160)
 FRAME_SIZE = 800         # kernel/arch/trap.odin: Trap_Frame (boot/entry.S: sub sp, sp, #800)
-USER_STACK_BOTTOM = USER_BASE + (1 << 20) - 4 * PAGE
+USER_STACK_BOTTOM = USER_BASE + (1 << 30) - 4 * PAGE  # kernel/mem_vm.odin: USER_STACK_TOP = USER_BASE + 1 GB
 
 symbols = []   # sorted [addr, size, name]
 markers = []   # ($x / $d, addr): code and data inside code sections

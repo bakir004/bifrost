@@ -10,7 +10,7 @@ Everything comes from the build, so the picture can't go stale:
   build/programs/sh.elf  a program's segments, for its virtual address space
   tools/kernelsyms.py the struct layouts
 
-Boxes are not to scale (a 16 MB pool and a 4 KB table get the same height);
+Boxes are not to scale (a 108 MB pool and a 4 KB table get the same height);
 every box says its address and size.
 """
 import os, re, subprocess, sys
@@ -49,7 +49,7 @@ def sections():
 
 SEC = sections()
 sym = lambda n: m.by_name[n][0]
-heap_start, pool_start, pool_end = sym("__stack_top"), sym("__pool_start"), sym("__pool_end")
+heap_start, pool_start, pool_end = sym("__kernel_end"), sym("__pool_start"), sym("__pool_end")
 
 # ---- column data: (label, detail, colour) per box ------------------------------
 
@@ -95,7 +95,7 @@ small, small_n = 0, 0
 for a, n, name, kind in sorted(glob):
     if n >= 2048 or name in IMPORTANT:
         if small_n: globals_.append(("", f"+ {small_n} small globals · {size(small)}", None)); small, small_n = 0, 0
-        what = {"kernel::tasks": "8 × Task (152 B)", "kernel::kernel_heap": "Heap: the kernel heap's free list",
+        what = {"kernel::tasks": "[dynamic]^Task: the list (its Tasks: heap)", "kernel::kernel_heap": "Heap: the kernel heap's free list",
                 "kernel::free_pages": "^Free_Page: the pool's free list", "kernel::current": "int: the running task",
                 "kernel::task_count": "int", "kernel::input_line": "the line being typed", "kernel::foreground": "int: owns the terminal", "kernel::text": "console text: 65536 × Cell",
                 "kernel::framebuffer": "1920×1080 pixels × 4 B", "arch::level1": "kernel's level-1 table",
@@ -105,7 +105,7 @@ for a, n, name, kind in sorted(glob):
         small += n; small_n += 1
 if small_n: globals_.append(("", f"+ {small_n} small globals · {size(small)}", None))
 last = max(a + n for a, n, _, _ in glob)
-globals_.append((f"{last:#x}  boot stack", f"console task's stack, up to __stack_top · {size(sym('__stack_top') - last)}", PINE))
+globals_.append((f"{sym('__boot_stack_ram'):#x}  boot stack's RAM", f"used at 0x8001_0000 (stack area) · {size(sym('__kernel_end') - sym('__boot_stack_ram'))}", PINE))
 
 # A program's virtual address space, from its ELF.
 out = subprocess.run([f"{LLVM}/llvm-readelf", "-l", "--wide", os.path.join(ROOT, "build", "programs", "sh.elf")],
@@ -122,16 +122,16 @@ for va, memsz, fl in segs:
     prog.append((f"{va:#x}  sh {label}", f"{perm} · {size(memsz)}", col))
     end = max(end, va + memsz)
 brk = (end + 4095) & ~4095
-prog += [(f"{brk:#x}  heap", "grows up with sbrk · rw- · up to the guard page", PINE),
+prog += [(f"{brk:#x}  heap", "grows up with sbrk · rw- · up to its heap limit (4 MB default)", PINE),
          (f"{m.USER_STACK_BOTTOM - 4096:#x}  guard page", "unmapped: heap or stack overflow faults", LOVE),
          (f"{m.USER_STACK_BOTTOM:#x}  stack", "4 pages · rw- · grows down", PINE),
-         (f"{m.USER_BASE + (1 << 20):#x}  top", "everything above: unmapped", DIM)]
+         (f"{m.USER_BASE + (1 << 30):#x}  top", "everything above: unmapped", DIM)]
 
 # Struct layouts: (name, size, [(offset, field, type)])
 task_types = dict(name="string (ptr, len)", color="u32", sp="uintptr: its trap frame", stack="[]u8: kernel stack",
                   state="Task_State", switches="int", run_ticks="u64", wake_at="u64", label="[8]u8", label_len="int",
                   table="^Page_Table", brk="uintptr", brk_mapped="uintptr", parent="int", exit_code="u64",
-                  waiting_for="int", hung_up="bool")
+                  waiting_for="int", hung_up="bool", heap_base="uintptr", heap_max="uintptr")
 structs = [
     ("Task  (kernel/task_sched.odin)", m.TASK_SIZE, [(o, n, task_types[n]) for n, o in sorted(m.TASK.items(), key=lambda x: x[1])]),
     ("Trap_Frame  (kernel/arch/trap.odin)", m.FRAME_SIZE, [(0, "x[31]", "x0 … x30"), (248, "elr", "where it continues (pc)"), (256, "spsr", "flags, EL, IRQ mask"), (264, "fpsr", "FP status"), (272, "fpcr", "FP control"), (280, "sp_el0", "the program's user stack pointer"), (288, "q[32]", "SIMD registers q0 … q31")]),
@@ -147,7 +147,7 @@ structs = [
 
 def P(name): a, n = SEC[name]; return a, n
 ta, tn = P(".text"); ra_, rn = P(".rodata"); da, dn = P(".data"); ba, bn = P(".bss")
-boot_lo = max(a + n for a, n, _, _ in glob)
+boot_ram = sym("__boot_stack_ram")
 fb = m.by_name["kernel::framebuffer"]; tx = m.by_name["kernel::text"]; tk = m.by_name["kernel::tasks"]
 progs_names = ", ".join(p for _, p in progs)
 
@@ -171,25 +171,25 @@ phys = [
   [f"arch::level1, arch::level2   the kernel's page tables (4 KB each)",
    f"kernel::text {tx[0]:#x}         console text, 65536 Cells (512 KB)",
    f"kernel::framebuffer {fb[0]:#x}  the screen, 7.9 MB",
-   f"kernel::tasks {tk[0]:#x}        8 × Task: name, state, sp, stack, table ...",
+   f"kernel::tasks {tk[0]:#x}        the task list: [dynamic]^Task (Tasks in the heap)",
    "kernel_heap, free_pages, current, input_line, ...  (small)"], ROSE,
   ["zeroed by _start at boot (not stored in kernel.elf)", "same role as a program's .bss"], 2.4),
- (boot_lo, "BOOT STACK  (64 KB)  — grows DOWN ↓",
-  ["kmain runs on it; later it is the console task's stack (task 0)"], PINE,
-  ["!! NO guard: if it overflows it writes into the end of .bss", "(tasks[], input_line ...) silently"], 1.1),
+ (boot_ram, "BOOT STACK's RAM  (64 KB)",
+  ["the console's (task 0) stack: kmain runs on it",
+   "but NOT at this address: mmu_init maps it at 0x8001_0000,",
+   "the top of slot 0 of the kernel stack area (right: entry 2)"], PINE,
+  ["the hole below it is at 0x8000_xxxx: addresses, not RAM"], 1.4),
  (heap_start, "KERNEL HEAP  (" + size(pool_start - heap_start) + ")  — fixed, never grows",
   ["lib/heap free list. Holds everything the kernel make()s:",
-   "• each task's KERNEL STACK (16 KB): Task.stack points here",
-   "      its TRAP FRAME (800 B) sits at the top while the task is paused: Task.sp",
-   "• task names (Task.name), the shell's command buffers, ...",
+   "• each Task (new) and the tasks list, task names, ...",
    "• free blocks"], PINE,
-  ["kernel's equivalent of a program's heap", "no page-table changes: all RAM is mapped once at boot",
-   "!! kernel stacks have NO guard page between them"], 2.6),
- (pool_start, "PAGE POOL  (16 MB = 4096 pages of 4 KB)",
+  ["kernel's equivalent of a program's heap", "no page-table changes: all RAM is mapped once at boot"], 2.0),
+ (pool_start, f"PAGE POOL  ({size(pool_end - pool_start)} = {(pool_end - pool_start) // 4096} pages of 4 KB)",
   ["every page a program owns comes from here (page_alloc):",
    "• its page tables: level 1, level 2, level 3",
    "• its code / constants / data pages (copied from its embedded ELF)",
    "• its heap pages (sbrk) and its 4 user-stack pages",
+   "• EVERY task's 16 KB kernel stack (4 pages) + stack-area tables",
    "• free pages (Free_Page list)"], FOAM,
   ["programs' memory lives HERE physically", "the kernel sees it at the same address (identity map)"], 2.6),
  (pool_end, "end of RAM", ["128 MB"], DIM, [], 0.6),
@@ -198,6 +198,9 @@ virt = [
  (0x0, "entry 0: devices (1 GB block)", ["UART, GIC, virtio, ramfb"], DIM, ["kernel only", "in EVERY program's table"], 0.9),
  (0x4000_0000, "entry 1: ALL OF RAM → arch::level2", ["the whole left column, kernel only"], DIM,
   ["so a syscall needs no table switch", "the program itself can't touch it (AP = EL1 only)"], 1.0),
+ (0x8000_0000, "entry 2: KERNEL STACKS → arch::kstack_l2", ["128 KB slot per task: [hole][stack at the top]",
+   "slot 0 = boot stack, slot n = task n's 16 KB"], DIM,
+  ["sh's syscalls run on ITS slot here (SP_EL1)", "the holes are missing entries: they cost no RAM"], 1.3),
 ]
 for va, memsz, fl in segs:
     label, col = names.get(fl, (fl, MUTE))
@@ -205,14 +208,16 @@ for va, memsz, fl in segs:
     virt.append((va, f"{label.upper()}  ({size(memsz)})", [perm, "from sh's ELF segment (lib/elf + user_elf)"],
                  col, ["→ copied into fresh POOL pages"], 1.2))
 virt += [
- (brk, "HEAP — grows UP ↑ with sbrk", ["std's lib/heap free list; new pages mapped on demand"], PINE, ["→ POOL pages, mapped by sbrk"], 1.2),
- (m.USER_STACK_BOTTOM - 4096, "GUARD PAGE (unmapped)", ["heap can't grow into it; stack overflow faults here"], LOVE, ["a program has a guard, the kernel doesn't"], 0.9),
+ (brk, "HEAP — grows UP ↑ with sbrk, up to its limit (4 MB default)", ["std's lib/heap free list; new pages mapped on demand",
+   "limit set at spawn (sh: NAME heap=8M); sbrk refuses past Task.heap_max"], PINE,
+  ["→ POOL pages, mapped by sbrk", "(the pool keeps 1 MB no heap can take)", "then a huge UNMAPPED gap: costs no tables"], 1.6),
+ (m.USER_STACK_BOTTOM - 4096, "GUARD PAGE (unmapped)", ["heap can't grow into it; stack overflow faults here"], LOVE, ["every kernel stack has a hole like it (entry 2)"], 0.9),
  (m.USER_STACK_BOTTOM, "USER STACK (16 KB) — grows DOWN ↓", ["sh's own code uses it at EL0 (SP_EL0)"], PINE,
-  ["→ 4 POOL pages", "its KERNEL stack is elsewhere: in the kernel heap"], 1.2),
- (m.USER_BASE + (1 << 20), "top: everything above is unmapped", [], DIM, [], 0.6),
+  ["→ 4 POOL pages", "its KERNEL stack: its slot in entry 2 (above)"], 1.2),
+ (m.USER_BASE + (1 << 30), "top: USER_BASE + 1 GB, everything above is unmapped", [], DIM, [], 0.6),
 ]
 
-W, H = 34, 24
+W, H = 34, 26
 fig = plt.figure(figsize=(W, H), dpi=90, facecolor=BG)
 ax = fig.add_axes([0, 0, 1, 1]); ax.set_xlim(0, W); ax.set_ylim(0, H); ax.axis("off")
 MONO = "DejaVu Sans Mono"
@@ -255,8 +260,9 @@ ax.text(19.0, pool[1] + 0.4, "sh's page table maps\neach of its pages to\na page
 e1 = R["entry 1"]
 arrow((24.0, (e1[0] + e1[1]) / 2), (16.05, (L[".text"][1] + L[".bss"][0]) / 2), MUTE, "", rad=-0.1)
 ax.text(20.0, (e1[0] + e1[1]) / 2 - 1.2, "entry 1 maps all of\nthe left column\n(kernel only)", color=MUTE, fontsize=11, family=MONO, ha="center")
-arrow((3.0, bss[0] + 0.5), (3.0, heapk[0] + 1.3), PINE, "", rad=0.5)
-ax.text(0.15, (bss[0] + heapk[0]) / 2 + 0.3, "Task.stack,\nTask.sp\n→ kernel\nstacks\nin the heap", color=PINE, fontsize=10.5, family=MONO)
+e2 = R["entry 2"]
+arrow((24.0, (e2[0] + e2[1]) / 2), (16.05, pool[0] + (pool[1] - pool[0]) * 0.3), PINE, "", rad=0.12)
+ax.text(17.6, (e2[0] + e2[1]) / 2 - 5.2, "task kernel stacks:\npool pages, mapped\ninto entry 2's slots", color=PINE, fontsize=11, family=MONO, ha="center")
 
 # The comparison, spelled out
 cmp = ["SAME SHAPE, DIFFERENT RULES",
@@ -266,15 +272,15 @@ cmp = ["SAME SHAPE, DIFFERENT RULES",
        "code/consts     writable + executable        r-x / r-- per 4 KB page",
        "stack(s)        boot stack + one 16 KB       one user stack (pool pages)",
        "                kernel stack PER TASK        + its kernel stack",
-       "                (in the kernel heap)         (in the kernel heap)",
-       "guard page      none                         between heap and stack",
+       "                (slots at 0x8000_0000)       (its slot there)",
+       "guard           a hole below every stack     a hole between heap and stack",
        "heap            fixed range, never grows     grows with sbrk",
        "heap pages      mapped once at boot          mapped one by one",
        "who loads it    QEMU copies kernel.elf       the kernel checks + maps its ELF",
        "is it a task?   NO: its code runs on behalf  yes (task 3)",
        "                of whichever task is current",
        "visible in      every program's table        only its own table",
-       "                (entries 0, 1; EL1 only)"]
+       "                (entries 0, 1, 2; EL1 only)"]
 for i, l in enumerate(cmp):
     ax.text(3.0, 2.9 - 0.0 - i * 0.0 + 0.0, "", color=INK)
 y = vbottom - 0.9

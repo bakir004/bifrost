@@ -23,6 +23,7 @@ SYS_SBRK  :: 4 // sbrk(increment)     -> the OLD end of the heap (= start of the
 SYS_PANIC :: 5 // panic(msg, len)     -> does not return: report msg, end the program
 SYS_READ  :: 6 // read(fd, buf, len)  -> bytes read: one typed line, '\n' included
 SYS_SPAWN :: 7 // spawn(name, len, flags) -> the new task's id: start a program as our child
+               // flags: bit 0 = detached; bits 12-63 = its heap limit in bytes (0 = 4 MB)
 SYS_WAIT  :: 8 // wait(id)            -> that child's exit code, once it has ended
 SYS_KILL  :: 9 // kill(id)            -> 0: end another task
 SYS_TIME  :: 10 // time()             -> microseconds since power-on
@@ -54,7 +55,7 @@ sync_handler :: proc "c" (sp: uintptr) -> uintptr {
 		// program; a crash in the kernel itself is fatal (same report as the
 		// other vector slots).
 		if from_user { return user_crashed(sp, esr) }
-		exception_handler(4, esr, arch.read_far(), f.elr)
+		exception_handler(4, esr, arch.read_far(), f.elr, sp + size_of(arch.Trap_Frame))
 	}
 
 	switch f.x[8] {
@@ -149,7 +150,11 @@ sys_spawn :: proc(name, len, flags: u64) -> u64 {
 	image := program_image(string(buf[:n]))
 	if image == nil { return SYS_ERROR }
 	parent := -1 if flags & SPAWN_DETACHED != 0 else current
-	slot, _ := task_create_user(string(buf[:n]), FOAM, image, parent = parent)
+	// The heap limit rides in the high bits: it's whole pages, so its low 12
+	// bits are always 0 and free for the flags.
+	heap_limit := uintptr(flags &~ 0xfff)
+	if heap_limit == 0 { heap_limit = HEAP_DEFAULT_LIMIT }
+	slot, _ := task_create_user(string(buf[:n]), FOAM, image, parent = parent, heap_limit = heap_limit)
 	if slot < 0 { return SYS_ERROR }
 	draw_status()
 	return u64(slot)
@@ -213,10 +218,10 @@ sys_sleep :: proc "contextless" (sp: uintptr, ms: u64) -> uintptr {
 // Grow-only: a "negative" increment arrives as a huge number and is refused
 // like any request that would run into the stack.
 sys_sbrk :: proc "contextless" (increment: u64) -> u64 {
-	t := &tasks[current]
+	t := tasks[current]
 	if t.table == nil { return SYS_ERROR } // kernel tasks use the kernel heap instead
 	old := t.brk
-	if increment > u64(USER_HEAP_LIMIT - old) { return SYS_ERROR }
+	if increment > u64(t.heap_max - old) { return SYS_ERROR } // its heap limit (<= USER_HEAP_LIMIT)
 	new_end := old + uintptr(increment)
 	if !heap_grow(t, new_end) { return SYS_ERROR } // out of pages
 	t.brk = new_end

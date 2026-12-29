@@ -33,10 +33,14 @@ all: $(KERNEL)
 # (boot/programs.S); `run NAME` copies them into fresh pages from the pool.
 #
 # USER_BASE: 4 GB, the first top-level (1 GB) slot above RAM.
-# POOL_BASE: the last 16 MB of RAM, handed out as 4 KB pages.
+# POOL_BASE: the page pool, from here to the end of RAM, handed out as 4 KB
+#   pages: programs' memory, page tables, kernel stacks. That's what grows, so
+#   it gets most of RAM (108 MB). The kernel heap only gets the ~10 MB between
+#   the kernel (__kernel_end) and the pool: it holds Tasks, names and lists,
+#   a few KB in practice. linker.ld refuses to link if the kernel reaches it.
 USER_BASE := 0x100000000
-POOL_BASE := 0x47000000
-POOL_SIZE := 0x1000000
+POOL_BASE := 0x41400000
+POOL_SIZE := 0x6C00000
 PROGRAMS  := hello crashme sneaky spin counter peek heap oob ask selfmod child family sh
 
 OBJCOPY ?= $(shell command -v llvm-objcopy || echo /opt/homebrew/opt/llvm/bin/llvm-objcopy)
@@ -84,6 +88,7 @@ $(BUILD)/odin/.stamp: $(ODIN_SRC) | $(BUILD)
 
 $(KERNEL): $(ASM_OBJS) $(BUILD)/odin/.stamp linker.ld
 	ld.lld -T linker.ld $(POOL_SYMS) --orphan-handling=error -nostdlib --gc-sections $(ASM_OBJS) $(BUILD)/odin/*.o -Map=$(BUILD)/kernel.map -o $@
+	python3 tools/check-frames.py $@ || (rm -f $@; false)  # no frame may skip a kernel stack's guard
 
 # Bring QEMU's window to the front once it appears (via AeroSpace, the window
 # manager). The helper runs in the background so QEMU keeps this terminal for

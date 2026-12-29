@@ -17,9 +17,16 @@ SECTIONS
         __bss_end = .;
     }
 
-    . = ALIGN(16);
-    . += 0x10000;           /* 64 KiB stack */
-    __stack_top = .;        /* the kernel heap starts here ... */
+    /* The boot stack's RAM: 64 KB. The kernel never uses it at this address:
+       mmu_init maps it at the top of slot 0 of the kernel stack area
+       (0x8000_0000, kernel/arch/mmu.odin), with nothing mapped below it. So
+       the guard below every kernel stack is a hole in the ADDRESSES, and
+       costs no RAM. The other tasks' stacks are pool pages, mapped there
+       too. */
+    . = ALIGN(4096);
+    __boot_stack_ram = .;
+    . += 0x10000;
+    __kernel_end = .;       /* the kernel heap starts here ... */
 
     /* ... and ends where the page pool starts (POOL_BASE, from the Makefile).
        The pool, up to the end of RAM, is handed out as 4 KB pages: user
@@ -27,7 +34,7 @@ SECTIONS
     __pool_start = POOL_BASE;
     __pool_end   = POOL_BASE + POOL_SIZE;
 
-    ASSERT(__stack_top <= __pool_start, "kernel has grown into the page pool")
+    ASSERT(__kernel_end <= __pool_start, "kernel has grown into the page pool")
 
     /* Not loaded into memory: symbol tables, for llvm-objdump and debuggers. */
     .symtab   0 : { *(.symtab) }

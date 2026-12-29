@@ -5,16 +5,13 @@ import "core:mem"
 import "kernel:arch"
 import "lib:heap"
 
-// The linker script defines __stack_top: the first address after the kernel
-// and its stack. Everything from there to the end of RAM is free.
-foreign {
-	@(link_name = "__stack_top") stack_top: u8
-}
+// Hand the kernel heap's RAM to the allocator: from the end of the kernel
+// (__kernel_end in linker.ld: after .bss and the boot stack's RAM) to the
+// page pool.
+foreign { @(link_name = "__kernel_end") kernel_end_sym: u8 }
 
-// Hand all free RAM to your allocator: from the end of the kernel to the
-// start of the user region (the last 2 MB, see user_programs.odin).
 memory_init :: proc() {
-	start := uintptr(&stack_top)
+	start := uintptr(&kernel_end_sym)
 	heap.init(&kernel_heap, ([^]u8)(rawptr(start))[:pool_start() - start]) // up to the page pool
 	pages_init()
 }

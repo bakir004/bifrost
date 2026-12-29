@@ -10,7 +10,12 @@ init :: proc "contextless" (pixels: []u32, width, height: int) -> bool {
 	sel := find_file("etc/ramfb")
 	if sel == 0 { return false } // QEMU was started without -device ramfb
 
-	cfg := Ramfb_Config {
+	// QEMU reads cfg and dma by DMA, at PHYSICAL addresses: it doesn't go
+	// through our page tables. Stack locals won't do, because kernel stacks
+	// live at virtual 0x8000_0000+ (arch.kernel_stack). Statics are in .bss,
+	// which is identity-mapped, so their address is also their physical one.
+	@(static) cfg: Ramfb_Config
+	cfg = Ramfb_Config {
 		addr   = u64be(uintptr(raw_data(pixels))),
 		fourcc = FOURCC_XRGB8888,
 		width  = u32be(width),
@@ -41,7 +46,8 @@ find_file :: proc "contextless" (name: string) -> u32 {
 
 // Write `size` bytes at `data` into fw_cfg item `sel` with a DMA transfer.
 dma_write :: proc "contextless" (sel: u32, data: rawptr, size: int) -> bool {
-	dma := Dma_Access {
+	@(static) dma: Dma_Access // physical address needed: see init
+	dma = Dma_Access {
 		control = u32be(sel << 16 | DMA_SELECT | DMA_WRITE),
 		length  = u32be(size),
 		address = u64be(uintptr(data)),
