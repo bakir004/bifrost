@@ -3,59 +3,56 @@ package kernel
 import "lib:fs"
 
 // =============================================================================
-// Programs as files, and each program's current folder.
+// Programs as files, each task's current folder, and its arguments.
 //
-// /bin holds the programs. The kernel image still carries them (programs.S),
+// /bin holds the programs. The kernel image still carries them (user_elf.odin),
 // the way an install disc does: whenever the kernel mounts the disk it copies
-// in any that are missing or differ. After that, running a program reads its
-// ELF from the FILE: `hello` is /bin/hello (like Unix's PATH), and `./hello`
-// or `docs/tool` is whatever file the path names.
+// in any that are missing or differ. After that, spawn("/bin/cat notes")
+// reads the ELF from the FILE. A bare name ("shell", "format") is the
+// kernel's built-in copy: that works without a disk, so a blank disk can be
+// formatted and the terminal can start its shell before anything is mounted.
 //
-// Every task has a current folder (`cd`): paths not starting with '/' start
-// there. A program starts in the folder of whoever started it.
+// Every task has a current folder (cd): paths not starting with '/' start
+// there. A program starts in the folder of whoever spawned it.
 // =============================================================================
 
-// The current task's current folder (the root before any task exists: at boot).
+// The current task's current folder (the root before any task has one).
 task_cwd :: proc "contextless" () -> u32 {
-	if current < 0 || current >= task_count || tasks[current] == nil { return fs.ROOT_INODE }
+	if current < 0 || current >= len(tasks) { return fs.ROOT_INODE }
 	c := tasks[current].cwd
 	return c if c != 0 else fs.ROOT_INODE
 }
 
-// Mount the disk if it needs it (after a raw write, such as format's, the
-// kernel looks again the next time a file is used), and refresh /bin.
-fs_ready :: proc "contextless" () -> bool {
-	if !fs_mounted && fs_need_mount {
-		fs_need_mount = false
-		if fs_mount() { install_programs() }
-	}
-	return fs_mounted
-}
-
-fs_need_mount: bool
-
 // Copy every built-in program to /bin/NAME, unless it's already there with
 // exactly these bytes. Mistakes are skipped, not fatal: the built-in copies
-// still run without a disk.
-install_programs :: proc "contextless" () {
+// still run without a disk. Returns how many it (re)wrote.
+RETIRED :: [?]string{"hello", "counter", "heaptest", "child", "family", "shmtest", "shmsend", "shmrecv", "spawner", "window", "window2"}
+
+install_programs :: proc "contextless" () -> (written: int) {
+	if !fs_mounted { return }
 	if _, bin, err := resolve("/bin"); err == .Not_Found {
 		if fs_mkdir("/bin") != nil { return }
 	} else if err != nil || bin.type != .Dir {
 		return
 	}
-	for name in PROGRAM_NAMES {
-		image := program_image(name)
+	for p in PROGRAMS {
 		buf: [64]u8
-		path := join(buf[:], "/bin/", name)
+		path := join(buf[:], "/bin/", p.name)
 		num, ino, err := resolve(path)
 		if err == .Not_Found {
 			num, err = fs_create(path)
 			if err == nil { ino, err = read_inode(num) }
 		}
-		if err != nil || ino.type != .File || same_bytes(&ino, image) { continue }
+		if err != nil || ino.type != .File || same_bytes(&ino, p.image) { continue }
 		if file_truncate(&ino) != nil { continue }
-		_, _ = file_write(num, &ino, 0, image)
+		if _, werr := file_write(num, &ino, 0, p.image); werr == nil { written += 1 }
 	}
+	// Programs that used to ship and no longer do: take them off older disks.
+	for name in RETIRED {
+		buf: [64]u8
+		if fs_remove(join(buf[:], "/bin/", name)) == nil { written += 1 }
+	}
+	return
 }
 
 @(private="file") compare_buf: [4096]u8 // a global: a 4 KB local would crowd a kernel stack
@@ -112,7 +109,7 @@ sys_getcwd :: proc "contextless" (buf, size: u64) -> u64 {
 	path: [PATH_MAX]u8
 	start := PATH_MAX // the path is built from its end backwards
 	num := task_cwd()
-	if fs_ready() {
+	if fs_mounted {
 		for _ in 0 ..< 64 { // deeper than that: stop (a damaged disk could loop)
 			if num == fs.ROOT_INODE { break }
 			ino, err := read_inode(num)
@@ -133,5 +130,14 @@ sys_getcwd :: proc "contextless" (buf, size: u64) -> u64 {
 	if start == PATH_MAX { start -= 1; path[start] = '/' } // the root
 	n := min(int(size), PATH_MAX - start)
 	copy(([^]u8)(uintptr(buf))[:n], path[start:start + n])
+	return u64(n)
+}
+
+// args: the command line after the program's name, as spawn got it.
+sys_args :: proc "contextless" (buf, size: u64) -> u64 {
+	t := tasks[current]
+	n := min(int(size), t.args_len)
+	if n > 0 && !user_range_ok(buf, u64(n), write = true) { return SYS_ERROR }
+	copy(([^]u8)(uintptr(buf))[:n], t.args[:n])
 	return u64(n)
 }

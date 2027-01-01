@@ -41,13 +41,14 @@ _start:
     // Build the page tables and turn the MMU on (kernel/arch/mmu.odin).
     // Odin code, but tiny: it runs with the MMU off, where unaligned
     // accesses fault and SIMD stores to RAM may too.
+    // It returns the boot stack's top (arch.BOOT_STACK_TOP) in x0, so the
+    // address is written only in Odin.
     bl      mmu_init
 
     // Now the boot stack's address works: switch to it. Nothing on the crash
     // stack is needed any more (mmu_init has returned), so the switch loses
     // nothing, and the crash stack is free again for its real job.
-    ldr     x0, =0x80020000 // arch.BOOT_STACK_TOP: the top of slot 0 of the stack area
-    mov     sp, x0
+    mov     sp, x0          // x0 = mmu_init's return value: the boot stack's top
     bl      kmain           // jump into Odin, on the boot stack
 
 park:
@@ -59,6 +60,7 @@ park:
 // that matches what happened. Must be 2 KB aligned.
 //   slot 4 and 8 (synchronous: svc or crash) -> sync_entry
 //   slot 5 and 9 (IRQ, from kernel or user)  -> irq_entry
+//   slot 4 (not svc), 6, 7 (kernel FIQ/SError)  -> kernel_fault: crash, on the crash stack
 //   every other slot puts its number in x0 and goes to exception_entry (crash)
 //   slots 0-3:   from this level, using SP_EL0     (sync, irq, fiq, serror)
 //   slots 4-7:   from this level, using SP_EL1     <- where our kernel runs
@@ -92,11 +94,16 @@ vectors:
     cmp     x0, #0x15       // 0x15: svc from AArch64
     mrs     x0, tpidr_el1   // x0 back (mrs leaves the flags alone)
     b.eq    sync_entry
+    mov     x5, #4          // kernel_fault's argument: the slot (fatal: x5 needn't be kept)
     b       kernel_fault
     .balign 0x80            // slot 5: an IRQ while the kernel is running
     b       irq_entry
-    ventry 6
-    ventry 7
+    .balign 0x80            // slot 6: an FIQ while the kernel is running (never enabled)
+    mov     x5, #6
+    b       kernel_fault
+    .balign 0x80            // slot 7: an SError while the kernel is running (a memory/bus error)
+    mov     x5, #7          //   sp may be bad here too: also leave the stack first
+    b       kernel_fault
     .balign 0x80            // slot 8: synchronous, from a user program (svc or crash)
     b       sync_entry
     .balign 0x80            // slot 9: an IRQ while a user program is running
@@ -120,16 +127,17 @@ report:
 1:  wfe                     // the handler doesn't return, but just in case
     b       1b
 
-// A fault in kernel code (slot 4, not an svc). Switch to crash_stack before
-// calling anything: the old sp may be inside the boot stack's guard, where
-// every push faults. The crash is fatal, so nothing needs saving; the old sp
-// goes to the report, which uses it to say "stack overflow".
+// A fatal exception in kernel code (slot 4 when it's not an svc, and slots 6
+// and 7), with its slot number in x5. Switch to crash_stack before calling
+// anything: the old sp may be inside a stack's guard, where every push
+// faults. The crash is fatal, so nothing needs saving; the old sp goes to the
+// report.
 kernel_fault:
     mov     x4, sp
     adrp    x0, crash_stack_top
     add     x0, x0, :lo12:crash_stack_top
     mov     sp, x0
-    mov     x0, #4
+    mov     x0, x5          // exception_handler's first argument: the slot
     b       report
 
 .section .bss

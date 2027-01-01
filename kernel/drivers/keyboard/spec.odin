@@ -19,8 +19,12 @@ KEY_LEFTCTRL   :: 29
 KEY_RIGHTCTRL  :: 97
 KEY_LEFTSHIFT  :: 42
 KEY_RIGHTSHIFT :: 54
+KEY_LEFTALT    :: 56  // Option on a Mac keyboard
+KEY_RIGHTALT   :: 100
 KEY_UP         :: 103
 KEY_PAGEUP     :: 104
+KEY_LEFT       :: 105
+KEY_RIGHT      :: 106
 KEY_DOWN       :: 108
 KEY_PAGEDOWN   :: 109
 KEY_LEFTMETA   :: 125 // Cmd on a Mac keyboard

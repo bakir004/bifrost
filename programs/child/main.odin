@@ -1,15 +1,13 @@
 package child
 
+import "lib:numfmt"
 import "programs:std"
 
-// Started by `family` with spawn. Reads a line (a child of the foreground
-// program may use the keyboard too), then exits with code 7 for its
-// parent's wait to collect.
+// Started by `family`: sleeps `n` × 100 ms, then exits with code n × 10.
 @(export, link_name = "program_main")
-main :: proc "c" () {
-	buf: [64]u8
-	std.printf("  child: what's your favourite color? ")
-	color := std.read_line(buf[:])
-	std.printf("  child: {} is a good one. Exiting with code 7.\n", color)
-	std.exit(7)
+main :: proc "c" (n: u64) {
+	buf: [96]u8
+	std.sleep(n * 100)
+	std.write(numfmt.format(buf[:], "  child {}: done after {} ms, exiting with {}\n", n, n * 100, n * 10))
+	std.exit(n * 10)
 }

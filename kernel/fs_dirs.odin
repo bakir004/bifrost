@@ -61,7 +61,7 @@ dir_add :: proc "contextless" (dir_num: u32, dir: ^fs.Inode, name: string, num: 
 
 // Follow `path` from the root. Returns its inode's number and the inode.
 resolve :: proc "contextless" (path: string) -> (num: u32, ino: fs.Inode, err: fs.Error) {
-	if !fs_ready() { return 0, {}, .No_File_System }
+	if !fs_mounted { return 0, {}, .No_File_System }
 	num = fs.ROOT_INODE if len(path) > 0 && path[0] == '/' else task_cwd()
 	ino = read_inode(num) or_return
 	rest := path

@@ -33,10 +33,12 @@ CACHE_SLOTS :: 16
 @(private="file") cache_valid: [CACHE_SLOTS]bool
 @(private="file") cache_used:  [CACHE_SLOTS]u64  // when it was last used, for picking one to reuse
 @(private="file") cache_clock: u64
+cache_hits, cache_misses: u64 // how often bread found the block already here, or had to read the disk
 
 // Block n's bytes: from the cache, or read from the disk into it.
 bread :: proc "contextless" (n: u32) -> (data: []u8, err: fs.Error) {
-	if s := find_slot(n); s >= 0 { return touch(s), nil }
+	if s := find_slot(n); s >= 0 { cache_hits += 1; return touch(s), nil }
+	cache_misses += 1
 	s := victim()
 	cache_valid[s] = false
 	if !disk.read_block(u64(n), cache_data[s][:]) { return nil, .Disk_Error }
@@ -62,8 +64,8 @@ bwrite :: proc "contextless" (n: u32) -> fs.Error {
 	return nil if disk.write_block(u64(n), cache_data[s][:]) else .Disk_Error
 }
 
-// Forget everything: the disk was changed behind the cache's back (a raw
-// disk write, such as format's).
+// Forget everything: the disk was changed behind the cache's back (the
+// format syscall writes its blocks straight to the disk).
 cache_forget :: proc "contextless" () { cache_valid = {} }
 
 // The u32 at entry i of block n: a pointer block's i-th block number.

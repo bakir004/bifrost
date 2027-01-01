@@ -23,7 +23,14 @@ import "lib:heap"
 // these procedures at the same time.
 // =============================================================================
 
-user_heap := heap.Heap{grow = grow_heap}
+user_heap := heap.Heap{grow = grow_heap, release = release_heap}
+
+released_pages: int // pages the kernel took back so far (for show)
+
+release_heap :: proc "contextless" (addr: uintptr, n: uint) {
+	r := syscall(SYS_RELEASE, u64(addr), u64(n), 0)
+	if r != ERROR { released_pages += int(r) }
+}
 
 heap_bytes: int                          // how much the heap has grown in total (for show)
 resized_in_place, resized_by_moving: int // how resizes were done (for show)

@@ -1,239 +1,233 @@
 package std
 
-import "lib:fs"
+import "lib:abi"
 
 // =============================================================================
-// std: what every program links with to talk to the kernel. Its standard
-// library, the role libc plays for C programs.
+// std: what every program links with to talk to the kernel (the role libc
+// plays for C programs).
 //
 // Programs are built and linked SEPARATELY from the kernel (see the Makefile),
 // so nothing here can call kernel code or touch kernel memory. The only way
-// in is `svc`, through syscall() in start.S. Numbers must match
-// kernel/trap_syscall.odin.
+// in is `svc`, through syscall() in start.S. The numbers must match
+// kernel/syscalls.odin.
 // =============================================================================
 
 SYS_WRITE :: 1
 SYS_SLEEP :: 2
 SYS_EXIT  :: 3
 SYS_SBRK  :: 4
-SYS_PANIC :: 5
-SYS_READ  :: 6
 SYS_SPAWN :: 7
 SYS_WAIT  :: 8
-SYS_KILL  :: 9
-SYS_TIME  :: 10
-SYS_POWEROFF :: 11
-SYS_DEBUG :: 12
-SYS_DISK_SIZE  :: 13
-SYS_DISK_READ  :: 14
-SYS_DISK_WRITE :: 15
-SYS_OPEN    :: 16
-SYS_CLOSE   :: 17
-SYS_READDIR :: 18
-SYS_MKDIR   :: 19
-SYS_REMOVE  :: 20
-SYS_READ_KEY :: 21
-SYS_TTY_MODE :: 22
-SYS_CHDIR    :: 23
-SYS_GETCWD   :: 24
+SYS_RELEASE :: 25
+SYS_WINDOW_CREATE :: 26
+SYS_WINDOW_PRESENT :: 27
+SYS_WINDOW_SIZE    :: 39
+SYS_FS_WATCH       :: 40
+SYS_TASKS :: 28
+SYS_UPTIME :: 29
+SYS_CLOCK :: 30
+SYS_SHM_CREATE :: 32
+SYS_SHM_CLOSE :: 33
+SYS_SHM_OFFER :: 34
+SYS_SHM_ACCEPT :: 35
+SYS_GETPID :: 36
+SYS_NOTIFY :: 37
+SYS_WAIT_NOTIFY :: 38
+SYS_NEXT_KEY :: 31
+SYS_KILL      :: 9
+SYS_POWEROFF  :: 11
+SYS_DISK_INFO :: 13
+SYS_FORMAT    :: 14
 
-STDIN  :: 0
 STDOUT :: 1
-STDOUT_STYLED :: 3 // write here and the kernel draws color markup: "#gold[hi]"
 ERROR  :: ~u64(0) // what a refused call returns (-1)
 
 foreign {
-	syscall :: proc "c" (n, a, b, c: u64) -> u64 --- // start.S: x8 = n, x0..x2 = a, b, c; svc #0
-	try_mask_irqs :: proc "c" () ---                  // start.S: a privileged instruction (for testing)
+	syscall :: proc "c" (n, a, b, c: u64, d: u64 = 0, e: u64 = 0) -> u64 --- // start.S: x8 = n, x0..x4 = a..e; svc #0
 }
 
-// The write system call: `s` exactly as it is, no formatting.
-// (std.print formats values and sends them through this.)
-// Returns the number of bytes written, or ERROR.
+// The write system call: `s` exactly as it is. Returns the bytes written, or ERROR.
 write :: proc "contextless" (s: string) -> u64 {
-	return syscall(SYS_WRITE, STDOUT, u64(uintptr(raw_data(s))), u64(len(s)))
+	if h := stdio(); h != nil { // we're in a terminal: into its grid (term.odin)
+		term_write(h, s)
+		return u64(len(s))
+	}
+	return syscall(SYS_WRITE, STDOUT, u64(uintptr(raw_data(s))), u64(len(s))) // the serial port
 }
 
-// The read system call: wait until the user types a line and presses Enter,
-// and store it in `buf`, the '\n' included. Returns the number of bytes
-// stored, or -1 if the kernel refused (another program is reading, or `buf`
-// isn't memory this program may write).
-read :: proc "contextless" (buf: []u8) -> int {
-	r := syscall(SYS_READ, STDIN, u64(uintptr(raw_data(buf))), u64(len(buf)))
-	return -1 if r == ERROR else int(r)
-}
-
-// One typed line without its '\n', as a string that points into `buf`.
-read_line :: proc "contextless" (buf: []u8) -> string {
-	n := read(buf)
-	if n <= 0 { return "" }
-	if buf[n - 1] == '\n' { n -= 1 }
-	return string(buf[:n])
-}
-
-// Like write, but color markup is drawn: "#gold[gold text] plain". For text
-// the program wrote itself; never pass it what a user typed (they could
-// change the colors of everything after it).
-write_styled :: proc "contextless" (s: string) -> u64 {
-	return syscall(SYS_WRITE, STDOUT_STYLED, u64(uintptr(raw_data(s))), u64(len(s)))
-}
-
-// Start a program as this program's child. `name` is a program in /bin
-// ("hello"), or the path of a program file ("./hello", "/bin/hello"). Returns its task
-// id, for wait, or -1 if there's no such program or no room.
-// detached: no parent: nobody can wait for it (or must), and it isn't part of
-// the foreground job, so it can't read the keyboard (the shell's `&`).
-// heap_limit: the most heap (sbrk) the program may use, in bytes, rounded up to
-// whole pages; 0 = the kernel's default, 4 MB.
-spawn :: proc "contextless" (name: string, detached := false, heap_limit := 0) -> int {
-	flags := (u64(heap_limit) + 0xfff) &~ 0xfff // whole pages: the low 12 bits are free for flags
-	if detached { flags |= 1 }
-	r := syscall(SYS_SPAWN, u64(uintptr(raw_data(name))), u64(len(name)), flags)
-	return -1 if r == ERROR else int(r)
-}
-
-// End task `id`. False if there's no such task, or it may not be ended (the
-// console and idle tasks, or the caller itself: use exit).
-kill :: proc "contextless" (id: int) -> bool { return syscall(SYS_KILL, u64(id), 0, 0) != ERROR }
-
-// Microseconds since the machine was switched on.
-time_us :: proc "contextless" () -> u64 { return syscall(SYS_TIME, 0, 0, 0) }
-
-poweroff :: proc "contextless" () -> ! {
-	syscall(SYS_POWEROFF, 0, 0, 0)
-	for {}
-}
-
-// Ask the kernel to run one of its diagnostics ("mem", "tasks", "elf ask"):
-// it prints the answer itself. False if it has no such diagnostic.
-debug :: proc "contextless" (cmd: string) -> bool {
-	return syscall(SYS_DEBUG, u64(uintptr(raw_data(cmd))), u64(len(cmd)), 0) != ERROR
-}
-
-// Wait until child `id` has ended and return its exit code (255 if it
-// crashed, panicked or was killed). ok = false if `id` isn't a child of ours
-// or was already waited for.
-wait :: proc "contextless" (id: int) -> (code: u64, ok: bool) {
-	r := syscall(SYS_WAIT, u64(id), 0, 0)
-	return r, r != ERROR
-}
-
-sleep :: proc "contextless" (ms: u64) { syscall(SYS_SLEEP, ms, 0, 0) }
-
+// End the program with `code`. Doesn't return.
 exit :: proc "contextless" (code: u64) -> ! {
 	syscall(SYS_EXIT, code, 0, 0)
-	for {} // not reached: the kernel never switches back to an exited task
+	for {} // not reached: the kernel never comes back here
 }
 
-// Grow the heap by `n` bytes. Returns the start of the new bytes (zeroed), or
-// nil if the kernel refused (out of memory, or it would run into the stack).
-// sbrk(0) returns the current end of the heap.
+// Sleep at least `ms` milliseconds. Other tasks run meanwhile.
+sleep :: proc "contextless" (ms: u64) {
+	syscall(SYS_SLEEP, ms, 0, 0)
+}
+
+// Grow the heap by `n` bytes: where they start, or nil if the kernel refused
+// (out of pages, or past this program's heap limit). sbrk(0): the heap's end.
 sbrk :: proc "contextless" (n: uint) -> rawptr {
 	r := syscall(SYS_SBRK, u64(n), 0, 0)
 	return nil if r == ERROR else rawptr(uintptr(r))
 }
 
-// ---- The raw disk: whole 4 KB blocks, numbered from 0 -------------------------
-
-DISK_BLOCK_SIZE :: 4096
-
-// How many blocks the disk has, or -1 if there's no disk.
-disk_blocks :: proc "contextless" () -> int {
-	r := syscall(SYS_DISK_SIZE, 0, 0, 0)
-	return -1 if r == ERROR else int(r)
+// Start a program as our child, from a command line: "/bin/cat notes" runs
+// that FILE with the arguments "notes" (std.args); a bare name ("shell") is
+// the kernel's built-in copy. `arg` is its main's argument (x0). Its pid, or
+// -code (an fs.Error: not found, ...) if it was refused: check i64(pid) < 0.
+spawn :: proc "contextless" (name: string, arg: u64 = 0) -> u64 {
+	// The child inherits our terminal, if we're in one (like Unix stdout).
+	return syscall(SYS_SPAWN, u64(uintptr(raw_data(name))), u64(len(name)), arg, u64(stdio_addr))
 }
 
-// Block `n` of the disk into `buf` (at least 4 KB). false if the kernel refused.
-disk_read :: proc "contextless" (n: int, buf: []u8) -> bool {
-	if len(buf) < DISK_BLOCK_SIZE { return false }
-	return syscall(SYS_DISK_READ, u64(n), u64(uintptr(raw_data(buf))), 0) == 0
+// Start a program and share our region at `region` with it (it becomes the
+// child's stdio if it's a grid). ~0 if refused.
+spawn_sharing :: proc "contextless" (name: string, arg: u64, region: rawptr) -> u64 {
+	return syscall(SYS_SPAWN, u64(uintptr(raw_data(name))), u64(len(name)), arg, u64(uintptr(region)))
 }
 
-// The first 4 KB of `buf` onto block `n` of the disk.
-disk_write :: proc "contextless" (n: int, buf: []u8) -> bool {
-	if len(buf) < DISK_BLOCK_SIZE { return false }
-	return syscall(SYS_DISK_WRITE, u64(n), u64(uintptr(raw_data(buf))), 0) == 0
+// Wait until our child `pid` ends: its exit code. ERROR if it isn't our child.
+wait :: proc "contextless" (pid: u64) -> u64 {
+	return syscall(SYS_WAIT, pid, 0, 0)
 }
 
-// ---- Files (kernel/fs_syscalls.odin) -------------------------------------------
-// Paths start at the root folder: "notes.txt", "docs/notes.txt", "/docs".
-// Every call says WHY it failed: an fs.Error (fs.error_text turns it into words).
-
-// The kernel's answer: a result, or -code for an error.
-@(private="file")
-fs_answer :: proc "contextless" (r: u64) -> (u64, fs.Error) {
-	if r > ~u64(0) - 64 { return 0, fs.Error(~r + 1) } // -1 .. -64: an error code
-	return r, nil
+// Open this program's window: w × h pixels with its top-left corner at (x, y)
+// on the screen (2880 × 1760). Returns its pixels, row after row, 0x00RRGGBB:
+// pixels[y * w + x]. nil if the kernel refused (too big, off screen, or
+// this program already has a window). `borderless`: no frame around it.
+// `hide_unfocused`: all or nothing: on top while focused, not drawn at all otherwise.
+window_create :: proc "contextless" (x, y, w, h: int, borderless := false, hide_unfocused := false, focus := false) -> []u32 {
+	flags: u64 = abi.WINDOW_BORDERLESS if borderless else 0
+	if hide_unfocused { flags |= abi.WINDOW_HIDE_UNFOCUSED }
+	if focus { flags |= abi.WINDOW_FOCUS }
+	r := syscall(SYS_WINDOW_CREATE, u64(x), u64(y), u64(w), u64(h), flags)
+	if r == ERROR { return nil }
+	window_base, window_w, window_h = uintptr(r), w, h
+	return ([^]u32)(uintptr(r))[:w * h]
 }
 
-// Open `path`. flags: fs.OPEN_WRITE, OPEN_CREATE, OPEN_TRUNCATE, OPEN_APPEND
-// (0: read only). Returns the file descriptor for read_file / write_file / close.
-open :: proc "contextless" (path: string, flags: u64 = 0) -> (fd: int, err: fs.Error) {
-	r, e := fs_answer(syscall(SYS_OPEN, u64(uintptr(raw_data(path))), u64(len(path)), flags))
-	return int(r), e
+// Where our window's pixels are, and the size we draw it at (window_size
+// updates it; window_present tells the kernel).
+window_base: uintptr
+window_w, window_h: int
+
+// The window's size NOW (Cmd+Alt+Arrow changes it, and the kernel pokes us),
+// and its pixels for that size: w × h, row after row. Call it before drawing
+// a frame; then draw the whole frame at that size.
+window_size :: proc "contextless" () -> (pixels: []u32, w, h: int) {
+	r := syscall(SYS_WINDOW_SIZE, 0, 0, 0)
+	if r != ERROR { window_w, window_h = int(r >> 32), int(r & 0xffff_ffff) }
+	return ([^]u32)(window_base)[:window_w * window_h], window_w, window_h
 }
 
-close :: proc "contextless" (fd: int) { syscall(SYS_CLOSE, u64(fd), 0, 0) }
-
-// Up to len(buf) bytes from where the file is at; 0 at its end.
-read_file :: proc "contextless" (fd: int, buf: []u8) -> (n: int, err: fs.Error) {
-	r, e := fs_answer(syscall(SYS_READ, u64(fd), u64(uintptr(raw_data(buf))), u64(len(buf))))
-	return int(r), e
+// The window's pixels are a finished frame: show them. True if they went on
+// the screen (false: another program's window is the visible one).
+window_present :: proc "contextless" () -> bool {
+	return syscall(SYS_WINDOW_PRESENT, u64(window_w), u64(window_h), 0) == 1 // the size we drew it at
 }
 
-write_file :: proc "contextless" (fd: int, data: []u8) -> (n: int, err: fs.Error) {
-	r, e := fs_answer(syscall(SYS_WRITE, u64(fd), u64(uintptr(raw_data(data))), u64(len(data))))
-	return int(r), e
+// Every live task (idle left out): fills `buf`, returns the part filled.
+tasks :: proc "contextless" (buf: []abi.Task_Info) -> []abi.Task_Info {
+	r := syscall(SYS_TASKS, u64(uintptr(raw_data(buf))), u64(len(buf)), 0)
+	if r == ERROR { return nil }
+	return buf[:r]
 }
 
-// The folder's next entry ("." and ".." included). false: no more.
-readdir :: proc "contextless" (fd: int, info: ^fs.Dir_Info) -> (got: bool, err: fs.Error) {
-	r, e := fs_answer(syscall(SYS_READDIR, u64(fd), u64(uintptr(info)), size_of(fs.Dir_Info)))
-	return r == 1, e
+// Milliseconds since the kernel started.
+uptime :: proc "contextless" () -> u64 { return syscall(SYS_UPTIME, 0, 0, 0) }
+
+// The wall clock: seconds since 1970-01-01 00:00, in local time.
+clock :: proc "contextless" () -> u64 { return syscall(SYS_CLOCK, 0, 0, 0) }
+
+// The oldest key this program hasn't read yet. Keys only arrive while its
+// window has the focus. Never waits: false if there's none.
+next_key :: proc "contextless" () -> (ev: abi.Key_Event, ok: bool) {
+	// The syscall must run first: `return ev, syscall(...)` would copy ev
+	// before the kernel filled it in.
+	ok = syscall(SYS_NEXT_KEY, u64(uintptr(&ev)), 0, 0) == 1
+	return
 }
 
-mkdir :: proc "contextless" (path: string) -> fs.Error {
-	_, e := fs_answer(syscall(SYS_MKDIR, u64(uintptr(raw_data(path))), u64(len(path)), 0))
-	return e
+// Read every waiting key into a line of text: characters are added,
+// Backspace removes the last one. `n` is how much of `line` is used.
+type_into :: proc "contextless" (line: []u8, n: ^int) {
+	BACKSPACE :: 14
+	for {
+		ev, ok := next_key()
+		if !ok { return }
+		if ev.value == abi.KEY_RELEASED { continue }
+		if ev.code == BACKSPACE {
+			if n^ > 0 { n^ -= 1 }
+		} else if ev.char >= ' ' && ev.char <= '~' && n^ < len(line) {
+			line[n^] = ev.char
+			n^ += 1
+		}
+	}
 }
 
-// Remove a file, or an empty folder.
-remove :: proc "contextless" (path: string) -> fs.Error {
-	_, e := fs_answer(syscall(SYS_REMOVE, u64(uintptr(raw_data(path))), u64(len(path)), 0))
-	return e
+// size bytes of new zeroed memory for IPC, or nil if the kernel refused.
+shm_create :: proc "contextless" (size: int) -> rawptr {
+	r := syscall(SYS_SHM_CREATE, u64(size), 0, 0)
+	return nil if r == ~u64(0) else rawptr(uintptr(r))
 }
 
-// ---- The terminal in raw mode (kernel/tty.odin) ----------------------------------
-// Normally (cooked) the kernel edits what you type and read() gets whole
-// lines. In raw mode every key comes to read_key() as it's pressed, and
-// nothing is echoed: the program draws the line itself (sh's prompt does).
-
-KEY_CTRL_C :: 0x03
-KEY_UP     :: 0x80 // the arrows have no ASCII code: the kernel gives them these
-KEY_DOWN   :: 0x81
-
-// true: raw, false: cooked. false if this program doesn't own the terminal.
-tty_raw :: proc "contextless" (on: bool) -> bool {
-	return syscall(SYS_TTY_MODE, 1 if on else 0, 0, 0) == 0
+// Unmap the shared region at p (from shm_create). False if there's none there.
+shm_close :: proc "contextless" (p: rawptr) -> bool {
+	return syscall(SYS_SHM_CLOSE, u64(uintptr(p)), 0, 0) == 0
 }
 
-// The next key (raw mode only): a character, '\t', '\b', '\n', KEY_CTRL_C,
-// KEY_UP or KEY_DOWN. Waits for one. -1 if the kernel refused.
-read_key :: proc "contextless" () -> int {
-	r := syscall(SYS_READ_KEY, 0, 0, 0)
-	return -1 if r == ERROR else int(r)
+// Offer our shared region at p to task pid. False if refused.
+shm_offer :: proc "contextless" (p: rawptr, pid: u64) -> bool {
+	return syscall(SYS_SHM_OFFER, u64(uintptr(p)), pid, 0) == 0
 }
 
-// Make `path` this program's current folder: where paths not starting with
-// '/' start. Programs it starts begin there too.
-chdir :: proc "contextless" (path: string) -> fs.Error {
-	_, e := fs_answer(syscall(SYS_CHDIR, u64(uintptr(raw_data(path))), u64(len(path)), 0))
-	return e
+// Map a region task `from` (0 = anyone) offered us; waits until one is offered.
+// nil if refused (or `from` ended without offering).
+shm_accept :: proc "contextless" (from: u64 = 0) -> rawptr {
+	r := syscall(SYS_SHM_ACCEPT, from, 0, 0)
+	return nil if r == ~u64(0) else rawptr(uintptr(r))
 }
 
-// The current folder's path ("/" or "/docs/old"), in buf.
-getcwd :: proc "contextless" (buf: []u8) -> string {
-	r := syscall(SYS_GETCWD, u64(uintptr(raw_data(buf))), u64(len(buf)), 0)
-	if r == ERROR || r > u64(len(buf)) { return "/" }
-	return string(buf[:r])
+// Our own pid.
+getpid :: proc "contextless" () -> u64 {
+	return syscall(SYS_GETPID, 0, 0, 0)
 }
+
+// Tell task pid "something changed" (it wakes from wait_notify). False if there's no such program.
+notify :: proc "contextless" (pid: u64) -> bool {
+	return syscall(SYS_NOTIFY, pid, 0, 0) == 0
+}
+
+// Sleep until some task notifies us (returns at once if one already did).
+wait_notify :: proc "contextless" () {
+	syscall(SYS_WAIT_NOTIFY, 0, 0, 0)
+}
+
+// ---- The disk (for format): its size and state, never its blocks -------------
+
+// How big the disk is and what file system it holds (info.blocks = 0: no disk).
+disk_info :: proc "contextless" () -> (info: abi.Disk_Info, ok: bool) {
+	ok = syscall(SYS_DISK_INFO, u64(uintptr(&info)), 0, 0) == 0
+	return
+}
+
+// Have the kernel put an empty file system on the disk. Returns the blocks
+// written, or -1.
+format :: proc "contextless" () -> int { return int(i64(syscall(SYS_FORMAT, 0, 0, 0))) }
+
+// Turn the machine off. Doesn't return.
+poweroff :: proc "contextless" () -> ! {
+	syscall(SYS_POWEROFF, 0, 0, 0)
+	for {}
+}
+
+// End task pid (it must be one of our descendants) and everything it started, with code abi.EXIT_KILLED.
+kill :: proc "contextless" (pid: u64) -> bool { return syscall(SYS_KILL, pid, 0, 0) == 0 }
+
+// Watch the file system: from now on any change to it (a file created,
+// written, emptied or removed, a folder made, a format) wakes our
+// wait_notify. Returns the change count: call it again after waking, and if
+// it's not what it was, something changed.
+fs_watch :: proc "contextless" () -> u64 { return syscall(SYS_FS_WATCH, 0, 0, 0) }

@@ -1,19 +1,17 @@
 package arch
 
-// =============================================================================
-// The ARM64 CPU's own controls, as Odin procedures. Each one is a few
-// instructions in boot/cpu.S: Odin has no syntax for system registers or for
-// instructions like wfi and hvc.
-// =============================================================================
-
+// The CPU's interrupt mask and sleep, as Odin procedures (boot/cpu.S).
 foreign {
 	@(link_name = "irq_enable") enable_irqs :: proc "c" () ---     // unmask IRQs on this core
 	irq_save           :: proc "c" () -> u64 ---                    // mask IRQs, return the old mask
 	irq_restore        :: proc "c" (flags: u64) ---                 // put back what irq_save returned
+	syscall            :: proc "c" (n, a, b, c: u64) -> u64 ---    // svc #0 with x8 = n, x0..x2 = a..c; returns x0
 	wait_for_interrupt :: proc "c" () ---                           // wfi: halt until an interrupt
-	@(link_name = "system_off") power_off :: proc "c" () -> ! ---  // PSCI SYSTEM_OFF (QEMU exits)
-	read_esr :: proc "c" () -> u64 --- // ESR_EL1: why the last synchronous exception happened
-	read_far :: proc "c" () -> u64 --- // FAR_EL1: the address a memory fault was about
+	system_off         :: proc "c" () -> ! ---                      // PSCI SYSTEM_OFF: QEMU exits
+	read_esr           :: proc "c" () -> u64 ---                    // ESR_EL1: why the last exception happened
+	read_far           :: proc "c" () -> u64 ---                    // FAR_EL1: the address a memory fault was about
+	user_can_read      :: proc "c" (addr: uintptr) -> bool ---      // could the PROGRAM read addr, with the current table?
+	user_can_write     :: proc "c" (addr: uintptr) -> bool ---      // ...or write it?
 }
 
 // Device register access. Each is exactly one plain load or store (see the

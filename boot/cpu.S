@@ -279,3 +279,18 @@ user_can_write:
     and     x0, x0, #1      // 1 = fault
     eor     x0, x0, #1      // 1 = writable
     ret
+
+// ---------------------------------------------------------------------------
+// tlb_flush_page(va): an entry for `va` was just taken away (valid -> invalid).
+// The TLB may still hold the old translation, and would keep using it: make
+// every core forget it. (Adding entries never needs this: the TLB doesn't
+// cache missing translations.)
+// ---------------------------------------------------------------------------
+.global tlb_flush_page
+tlb_flush_page:
+    dsb     ishst           // the cleared entry is written before the TLB is told
+    lsr     x0, x0, #12     // tlbi takes the page number, not the address
+    tlbi    vaae1is, x0     // forget va's translation, for any ASID, on every core
+    dsb     ish             // ...and wait until that's done
+    isb
+    ret

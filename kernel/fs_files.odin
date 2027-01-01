@@ -1,43 +1,17 @@
 package kernel
 
 import "base:intrinsics"
-import "kernel:drivers/disk"
 import "lib:fs"
 
 // =============================================================================
-// The file system, part 1: blocks, inodes and the bytes of a file.
+// Files without names: the two bitmaps (which inodes and blocks are free),
+// reading and writing inodes, the translation file block -> disk block
+// (direct, then single, then double pointers), and bytes in and out of a
+// file. Copied from the original (kernel/fs_files.odin).
 //
-//   mount            read the superblock: is there a file system, and where is everything
-//   alloc_block      take a free block (block bitmap), zeroed
-//   alloc_inode      take a free inode (inode bitmap)
-//   read/write_inode inode n is at block inode_table + n/64, byte (n%64)*64
-//   block_of         THE TRANSLATION: file block i -> disk block, through the
-//                    inode's direct / single / double pointers (lib/fs
-//                    pointer_path), allocating missing blocks if asked
-//   file_read/write  any bytes at any offset: split into blocks, copy the parts
-//   file_truncate    give all of a file's blocks back
-//
-// Folders and paths are in fs_dirs.odin, the system calls in fs_syscalls.odin.
-// The disk layout itself (the structs, the math) is lib/fs.
+// Everything runs inside system calls, with IRQs masked, on one core.
 // =============================================================================
 
-fs_mounted: bool
-fs_sb:      fs.Superblock
-
-// Look for a file system on the disk. Called at boot, and again after a raw
-// disk write (format) may have changed everything.
-fs_mount :: proc "contextless" () -> bool {
-	cache_forget()
-	fs_mounted = false
-	if !disk.present() { return false }
-	b, err := bread(0)
-	if err != nil { return false }
-	sb, ok := fs.read_superblock(b)
-	// Don't trust it blindly: it must fit on this disk.
-	if !ok || u64(sb.block_count) > disk.blocks || sb.data_start >= sb.block_count { return false }
-	fs_sb, fs_mounted = sb, true
-	return true
-}
 
 // ---- The bitmaps ---------------------------------------------------------------
 

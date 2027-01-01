@@ -17,7 +17,7 @@ SECTIONS
         __bss_end = .;
     }
 
-    /* The boot stack's RAM: 64 KB. The kernel never uses it at this address:
+    /* The boot stack's RAM: 16 KB, the same size as every kernel stack. The kernel never uses it at this address:
        mmu_init maps it at the top of slot 0 of the kernel stack area
        (0x8000_0000, kernel/arch/mmu.odin), with nothing mapped below it. So
        the guard below every kernel stack is a hole in the ADDRESSES, and
@@ -25,7 +25,7 @@ SECTIONS
        too. */
     . = ALIGN(4096);
     __boot_stack_ram = .;
-    . += 0x10000;
+    . += 0x4000;
     __kernel_end = .;       /* the kernel heap starts here ... */
 
     /* ... and ends where the page pool starts (POOL_BASE, from the Makefile).

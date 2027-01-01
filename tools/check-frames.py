@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Fail the build if a kernel procedure's stack frame could jump over a kernel
 stack's guard: the hole below each stack in the kernel stack area
-(kernel/arch/mmu.odin: at least 64 KB of unmapped addresses below the boot
-stack and below each task's 16 KB kernel stack).
+(kernel/arch/mmu.odin: 16 KB of unmapped addresses below every 16 KB kernel
+stack, in its 32 KB slot).
 
 A guard page only works if every stack overflow TOUCHES it. A procedure moves
 sp down by its whole frame in one go (`sub sp, sp, #N`) without touching the
 memory in between, so a frame bigger than the guard could skip it and land in
-mapped memory below. With every frame at most MAX_FRAME and the guard 4x that,
-the first write after crossing the stack's bottom always lands in the guard.
+mapped memory below. With every frame at most the guard's size, sp can't get
+past the guard in one step: the first access below the stack's bottom always
+lands in it.
 
 Checks, in the disassembly of build/kernel.elf:
   - each procedure's total sp decrease (sub sp / pre-indexed stores) <= MAX_FRAME
@@ -18,10 +19,10 @@ Checks, in the disassembly of build/kernel.elf:
 """
 import re, subprocess, sys
 
-MAX_FRAME = 16 * 1024
-GUARD = 64 * 1024
+GUARD = 16 * 1024      # must match KSTACK_SLOT - KSTACK_SIZE in kernel/arch/mmu.odin
+MAX_FRAME = GUARD
 ALLOWED_SP_SET = {"_start", "irq_entry", "sync_entry", "kernel_fault"}  # mov sp, x0: switching stacks on purpose
-assert GUARD >= 4 * MAX_FRAME
+assert GUARD >= MAX_FRAME
 
 elf = sys.argv[1] if len(sys.argv) > 1 else "build/kernel.elf"
 dis = subprocess.run(["/opt/homebrew/opt/llvm/bin/llvm-objdump", "-d", "--no-show-raw-insn", elf],

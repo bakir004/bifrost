@@ -235,7 +235,7 @@ error_text :: proc "contextless" (e: Error) -> string {
 	switch e {
 	case .None:           return "ok"
 	case .Refused:        return "refused"
-	case .No_File_System: return "the disk has no file system (run /bin/format)"
+	case .No_File_System: return "the disk has no file system (run format)"
 	case .Not_Found:      return "not found"
 	case .Exists:         return "already exists"
 	case .Not_A_Folder:   return "not a folder"

@@ -35,6 +35,10 @@ Heap :: struct {
 	// start; n = 0 only returns the current end. nil if it fails, or if the
 	// heap can't grow (leave `grow` nil for that).
 	grow:      proc "contextless" (n: uint) -> rawptr,
+	// Optional: free memory in [addr, addr + n) won't be needed for a while,
+	// so its whole pages may be given back to the system. Their contents are
+	// lost (they come back as zeroes): only called on bytes no header lives in.
+	release:   proc "contextless" (addr: uintptr, n: uint),
 }
 
 // In front of every block handed out.
@@ -126,7 +130,8 @@ alloc :: proc "contextless" (h: ^Heap, size, alignment: int) -> rawptr {
 
 // Put the region [start, end) back into the free list, at its place by
 // address, merging it with the blocks right before and after if they touch.
-insert :: proc "contextless" (h: ^Heap, start, end: uintptr) {
+// Returns the free block [start, end) ended up in.
+insert :: proc "contextless" (h: ^Heap, start, end: uintptr) -> ^Free_Block {
 	prev: ^Free_Block = nil
 	next := h.free_list
 	for next != nil && uintptr(next) < start {
@@ -145,7 +150,9 @@ insert :: proc "contextless" (h: ^Heap, start, end: uintptr) {
 	if prev != nil && uintptr(prev) + uintptr(prev.size) == start { // touches the block before
 		prev.size += freed.size
 		prev.next = freed.next
+		return prev
 	}
+	return freed
 }
 
 // Take back a block that alloc handed out. The region to give back is
@@ -154,8 +161,17 @@ free :: proc "contextless" (h: ^Heap, ptr: rawptr) {
 	hd := header_of(ptr) // read first: insert may write a Free_Block over it
 	start := hd.start
 	end   := align_up(uintptr(ptr) + uintptr(hd.size), 16)
-	insert(h, start, end)
+	b := insert(h, start, end)
+	// Freed at least a page's worth: let its pages go. Not the first bytes of
+	// the free block it's now part of: that's where the block's own header is,
+	// and the free list must stay readable.
+	if h.release != nil && end - start >= RELEASE_MIN {
+		lo := max(start, uintptr(b) + size_of(Free_Block))
+		h.release(lo, uint(end - lo))
+	}
 }
+
+RELEASE_MIN :: 4096 // smaller frees can't hold a whole page: not worth asking
 
 // Make room for `size` more bytes (header and alignment included) by growing
 // the heap, in multiples of GROW_MIN. If the last free block already reaches
