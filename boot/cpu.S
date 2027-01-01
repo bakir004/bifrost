@@ -14,6 +14,37 @@
 // device BEFORE the register write that tells it to look ("dsb st"), and a
 // register read must finish before later reads of RAM the device filled.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// copy_bytes(dst, src, n): a fast memcpy for big copies (the compositor's
+// window pixels). Odin's own memcpy, in a freestanding build, is a byte loop
+// that isn't even optimized: 4 MB of window took ~14 ms. This moves 64 bytes
+// per round with plain x registers (no SIMD, so no FP state to worry about),
+// then finishes byte by byte.
+// ---------------------------------------------------------------------------
+.global copy_bytes
+copy_bytes:
+    cmp     x2, #64
+    b.lo    2f
+1:  ldp     x3, x4,  [x1]
+    ldp     x5, x6,  [x1, #16]
+    ldp     x7, x8,  [x1, #32]
+    ldp     x9, x10, [x1, #48]
+    stp     x3, x4,  [x0]
+    stp     x5, x6,  [x0, #16]
+    stp     x7, x8,  [x0, #32]
+    stp     x9, x10, [x0, #48]
+    add     x0, x0, #64
+    add     x1, x1, #64
+    sub     x2, x2, #64
+    cmp     x2, #64
+    b.hs    1b
+2:  cbz     x2, 4f
+3:  ldrb    w3, [x1], #1
+    strb    w3, [x0], #1
+    subs    x2, x2, #1
+    b.ne    3b
+4:  ret
+
 .global mmio_read8
 mmio_read8:
     ldrb    w0, [x0]

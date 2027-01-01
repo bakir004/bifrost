@@ -1,6 +1,5 @@
 package kernel
 
-import "base:intrinsics"
 import "kernel:arch"
 import "lib:abi"
 
@@ -155,9 +154,9 @@ move_window :: proc "contextless" (t: ^Task, dx, dy: int) {
 	x := clamp(w.x + dx, f, WIDTH - w.w - f)
 	y := clamp(w.y + dy, f, HEIGHT - w.h - f)
 	if x == w.x && y == w.y { return } // at the edge already
-	fill_rect(w.x - f, w.y - f, w.w + 2 * f, w.h + 2 * f, BACKGROUND) // where it was
+	old := outer(t)
 	w.x, w.y = x, y
-	for c := back; c != nil; c = c.window.above { draw_window(c) }
+	repaint_union(old, outer(t)) // where it was and where it is, each pixel once
 }
 
 // Resize t's window by (dw, dh): its right and bottom edges move; at least
@@ -178,9 +177,9 @@ resize_window :: proc "contextless" (t: ^Task, dw, dh: int) {
 		w.mapped += PAGE_SIZE
 	}
 	arch.sync_table()
-	fill_rect(w.x - f, w.y - f, w.w + 2 * f, w.h + 2 * f, BACKGROUND) // the old size's place
+	old := outer(t)
 	w.w, w.h = nw, nh
-	for c := back; c != nil; c = c.window.above { draw_window(c) }
+	repaint_union(old, outer(t)) // new area: the window's own background until it redraws
 	poke(t)
 }
 
@@ -265,11 +264,88 @@ window_closed :: proc "contextless" (t: ^Task) {
 // only what nothing above it covers, so whatever was under t shows through.
 // Call it once t is no longer drawn: closed (unlinked), or hidden (unfocused).
 erase :: proc "contextless" (t: ^Task) {
+	r := outer(t)
+	repaint(r.x, r.y, r.w, r.h) // t is unlinked or not shown: what's under it appears
+}
+
+// ---- Repainting a rectangle: every pixel once, with its final color ---------
+// Moving a window used to fill its old place with the desktop and then redraw
+// every window from the back. QEMU shows the framebuffer whenever it likes,
+// so it sometimes caught the in-between state: flicker. repaint instead goes
+// through the windows front to back and gives each pixel to the first one
+// that has it (its frame or its content); what none has gets the desktop.
+// Nothing is drawn twice, so no wrong color is ever on the screen.
+
+Rect :: struct { x, y, w, h: int }
+
+// t's window with its frame.
+outer :: proc "contextless" (t: ^Task) -> Rect {
 	w := t.window
-	fill_rect(w.x - w.frame, w.y - w.frame, w.w + 2 * w.frame, w.h + 2 * w.frame, BACKGROUND)
-	for c := back; c != nil; c = c.window.above {
-		if c != t { draw_window(c) }
+	return {w.x - w.frame, w.y - w.frame, w.w + 2 * w.frame, w.h + 2 * w.frame}
+}
+
+// Repaint the smallest rectangle that holds both a and b.
+repaint_union :: proc "contextless" (a, b: Rect) {
+	x0, y0 := min(a.x, b.x), min(a.y, b.y)
+	x1, y1 := max(a.x + a.w, b.x + b.w), max(a.y + a.h, b.y + b.h)
+	repaint(x0, y0, x1 - x0, y1 - y0)
+}
+
+repaint :: proc "contextless" (x, y, w, h: int) {
+	x0, x1 := max(x, 0), min(x + w, WIDTH)
+	y0, y1 := max(y, 0), min(y + h, HEIGHT)
+	if x0 >= x1 { return }
+	for row in y0 ..< y1 {
+		free: [MAX_SPANS]Span = --- // the parts of this row no window has claimed yet (not zeroed)
+		free[0] = {x0, x1}
+		n := 1
+		for t := front; t != nil && n > 0; t = t.window.below {
+			if !shown(t) { continue }
+			o := outer(t)
+			if row < o.y || row >= o.y + o.h { continue }
+			kept: [MAX_SPANS]Span = --- // not zeroed: filled before it is read (zeroing is a slow byte loop here)
+			m := 0
+			for s in free[:n] {
+				a, b := max(s.x0, o.x), min(s.x1, o.x + o.w)
+				if a >= b { kept[m] = s; m += 1; continue } // t isn't on this span
+				paint_window_span(t, row, a, b)
+				if s.x0 < a && m < MAX_SPANS { kept[m] = {s.x0, a}; m += 1 } // still free: left of t
+				if b < s.x1 && m < MAX_SPANS { kept[m] = {b, s.x1}; m += 1 } // and right of it
+			}
+			for i in 0 ..< m { free[i] = kept[i] } // only what's used: a whole-array copy is a 1 KB byte loop
+			n = m
+		}
+		for s in free[:n] { // no window here: the desktop
+			for &p in framebuffer[row * WIDTH + s.x0:][:s.x1 - s.x0] { p = BACKGROUND }
+		}
 	}
+}
+
+// Screen row `row`, columns [a, b), all inside t's outer rectangle: its
+// frame where the frame is, its last frame's pixels where the content is.
+paint_window_span :: proc "contextless" (t: ^Task, row, a, b: int) {
+	w := t.window
+	frame: u32 = FRAME_COLOR if t == focused else FRAME_DIM
+	fill :: proc "contextless" (row, a, b: int, color: u32) {
+		if a < b { for &p in framebuffer[row * WIDTH + a:][:b - a] { p = color } }
+	}
+	if row < w.y || row >= w.y + w.h { fill(row, a, b, frame); return } // a top or bottom frame row
+	cx0, cx1 := max(a, w.x), min(b, w.x + w.w) // the content part
+	fill(row, a, min(b, w.x), frame)            // left frame
+	fill(row, max(a, w.x + w.w), b, frame)      // right frame
+	if cx0 >= cx1 { return }
+	r, col, count := row - w.y, cx0 - w.x, cx1 - cx0
+	have := 0
+	if r < w.drawn_h { have = clamp(w.drawn_w - col, 0, count) } // what the last frame has
+	if have > 0 { copy_window_bytes(t, r, col, have) }
+	if have < count { fill(row, cx0 + have, cx1, pad_color(t)) } // grown past it: until the program redraws
+}
+
+// What to show where a window has grown past its last frame: that frame's
+// top-left pixel, usually its background, so the new strip doesn't flash.
+pad_color :: proc "contextless" (t: ^Task) -> u32 {
+	p := translate(t.table, USER_WINDOW_BASE)
+	return (^u32)(p)^ & 0x00ff_ffff if p != 0 else BACKGROUND
 }
 
 // ---- Drawing, with what's covered cut out ------------------------------------
@@ -288,14 +364,14 @@ visible_spans :: proc "contextless" (t: ^Task, y, x0, x1: int, out: ^[MAX_SPANS]
 		ax0, ax1 := aw.x - aw.frame, aw.x + aw.w + aw.frame
 		if y < aw.y - aw.frame || y >= aw.y + aw.h + aw.frame { continue } // not on this row
 		// Cut [ax0, ax1) out of every span: a span loses its middle, a side, or all of it.
-		kept: [MAX_SPANS]Span
+		kept: [MAX_SPANS]Span = --- // not zeroed: filled before it is read (zeroing is a slow byte loop here)
 		m := 0
 		for s in out[:n] {
 			if ax1 <= s.x0 || ax0 >= s.x1 { kept[m] = s; m += 1; continue } // no overlap
 			if s.x0 < ax0 && m < MAX_SPANS { kept[m] = {s.x0, ax0}; m += 1 } // the part to its left
 			if ax1 < s.x1 && m < MAX_SPANS { kept[m] = {ax1, s.x1}; m += 1 } // the part to its right
 		}
-		out^ = kept
+		for i in 0 ..< m { out[i] = kept[i] } // only what's used: a whole-array copy is a 1 KB byte loop
 		n = m
 	}
 	return n
@@ -323,7 +399,7 @@ draw_frame :: proc "contextless" (t: ^Task) {
 
 // Fill a rectangle that belongs to t's window, except where windows above cover it.
 fill_visible :: proc "contextless" (t: ^Task, x, y, w, h: int, color: u32) {
-	spans: [MAX_SPANS]Span
+	spans: [MAX_SPANS]Span = --- // not zeroed: filled before it is read (zeroing is a slow byte loop here)
 	for row in y ..< y + h {
 		n := visible_spans(t, row, x, x + w, &spans)
 		for s in spans[:n] {
@@ -339,7 +415,7 @@ fill_visible :: proc "contextless" (t: ^Task, x, y, w, h: int, color: u32) {
 compose :: proc "contextless" (t: ^Task) -> bool {
 	if !shown(t) { return false }
 	w := t.window
-	spans: [MAX_SPANS]Span
+	spans: [MAX_SPANS]Span = --- // not zeroed: filled before it is read (zeroing is a slow byte loop here)
 	any := false
 	for row in 0 ..< w.h {
 		n := visible_spans(t, w.y + row, w.x, w.x + w.w, &spans)
@@ -352,7 +428,8 @@ compose :: proc "contextless" (t: ^Task) -> bool {
 			if row < w.drawn_h { have = clamp(w.drawn_w - col, 0, count) }
 			if have > 0 { copy_window_bytes(t, row, col, have) }
 			if have < count {
-				for &p in framebuffer[(w.y + row) * WIDTH + s.x0 + have:][:count - have] { p = BACKGROUND }
+				pad := pad_color(t)
+				for &p in framebuffer[(w.y + row) * WIDTH + s.x0 + have:][:count - have] { p = pad }
 			}
 		}
 	}
@@ -369,16 +446,8 @@ copy_window_bytes :: proc "contextless" (t: ^Task, row, col, count: int) {
 	end := va + uintptr(count * 4)
 	for va < end {
 		n := min(end - va, PAGE_SIZE - (va & (PAGE_SIZE - 1))) // up to the end of this page
-		intrinsics.mem_copy_non_overlapping(rawptr(dst), rawptr(translate(t.table, va)), int(n))
+		arch.copy_bytes(rawptr(dst), rawptr(translate(t.table, va)), uint(n)) // 64 bytes a round (cpu.S)
 		dst += n
 		va  += n
-	}
-}
-
-// Fill a rectangle of the screen, whatever is there. The caller keeps it on screen.
-fill_rect :: proc "contextless" (x, y, w, h: int, color: u32) {
-	for row in y ..< y + h {
-		line := framebuffer[row * WIDTH + x:][:w]
-		for &p in line { p = color }
 	}
 }

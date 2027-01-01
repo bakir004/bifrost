@@ -14,6 +14,10 @@ foreign {
 	user_can_write     :: proc "c" (addr: uintptr) -> bool ---      // ...or write it?
 }
 
+foreign {
+	copy_bytes :: proc "c" (dst, src: rawptr, n: uint) --- // boot/cpu.S: a fast memcpy (Odin's is a byte loop here)
+}
+
 // Device register access. Each is exactly one plain load or store (see the
 // MMIO comment in boot/cpu.S for why that matters under the Hypervisor framework).
 foreign {
