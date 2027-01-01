@@ -1,16 +1,329 @@
 # Bifrost
 
-A small operating system written in Odin for 64-bit ARM, run in QEMU on a Mac.
-It has preemptive tasks with their own address spaces, a compositor with
-windows, a terminal and a shell, a file system (BFFS) on a virtio disk, and
-programs in /bin that talk to the kernel through system calls.
+A small operating system for 64-bit ARM, written from scratch in [Odin](https://odin-lang.org).
+It runs on QEMU's `virt` machine, directly on an Apple Silicon Mac's CPU through
+Apple's Hypervisor framework, or emulated on any other computer.
 
-    make run     # build everything and boot it in a QEMU window
-    make test    # the host tests for lib/
+![Bifrost running in QEMU: the file explorer previewing a note, and the terminal in front of it](docs/screenshot.png)
 
-At boot you get the taskbar and a terminal. Type `help` for the commands;
-Cmd+Space opens the launcher (shell, files), `seed` fills the disk with
-sample files to browse.
+## What it does
+
+- **A desktop with windows.** Every program that wants a window asks the kernel
+  for one and draws its own pixels; the kernel's compositor puts them on a
+  2880×1760 screen (QEMU's `ramfb`), each pixel written once with its final
+  color, so moving and resizing don't flicker. Windows have a frame that shows
+  which one has the keyboard, can be moved and resized from the keyboard, and
+  can ask to be shown only while focused.
+- **A taskbar** (a borderless window at the top) with the open programs, the
+  date and time from the real-time clock, and the uptime. Cmd+1..9 focuses the
+  Nth name on it.
+- **A launcher** (Cmd+Space) with a search field: typing filters the programs
+  by name or by what they do.
+- **A terminal and a shell, as two programs.** The terminal owns a grid of
+  characters in memory it shares with the shell (shared-memory IPC); the shell
+  and whatever it runs write into the grid, the terminal draws it. The shell
+  has history (Up/Down), Tab completion, line editing, Ctrl+C, scrollback
+  (Shift+Up/Down), and text re-wraps when the window is resized.
+- **A file explorer** (`files`): a folder's entries on the left, and the
+  highlighted file's text, or the highlighted folder's entries, on the right.
+  It updates by itself when anything on the disk changes.
+- **A file system (BFFS)** on a 32 MB virtio disk: 4 KB blocks, 2048 inodes,
+  folders, files up to ~4 GB through direct, single and double block pointers.
+  `ls`, `cat`, `write`, `mkdir`, `rm` are ordinary programs in `/bin`, read
+  from the disk when they run. `seed` formats the disk and fills it with a
+  realistic home folder to explore.
+- **Tasks**: preemptive round-robin multitasking with 50 ms time slices and a
+  tickless timer (it fires only when something is due). An idle task halts
+  the CPU (`wfi`) when nothing is ready.
+- **Memory**:
+  - the MMU on, with caches and per-page permissions
+  - a page pool (84 MB) and a kernel heap (a first-fit, merging free list
+    behind Odin's `make` / `new`)
+  - virtually mapped kernel stacks: each task's 16 KB stack sits in its own
+    32 KB slot at `0x8000_0000`, with an unmapped hole below it, so an overflow
+    faults instead of overwriting anything (and the build refuses stack frames
+    big enough to jump a hole)
+- **User programs** are ELF files, each in its **own address space** (its own
+  page table), all linked at `0x1_0000_0000`. Their heap is demand-paged (a
+  page is mapped the first time it's touched) and pages they free go back to
+  the pool. A program that crashes or breaks the rules is ended; everything
+  else keeps running.
+- **System calls** are the only way in: `write`, `read`, `sleep`, `exit`,
+  `sbrk`, `release`, `spawn`, `wait`, `kill` (a whole family), `getpid`,
+  files (`open`, `close`, `readdir`, `mkdir`, `remove`, `chdir`, `getcwd`,
+  ...), windows (`window_create`, `window_present`, `window_size`), keys
+  (`next_key`), shared memory (`shm_create`, `shm_offer`, `shm_accept`,
+  `shm_close`), wake-ups (`notify`, `wait_notify`, `fs_watch`), `tasks`,
+  `uptime`, `clock`, `disk_info`, `format`, `poweroff`.
+
+## Running Bifrost
+
+Bifrost is built for 64-bit ARM, but **you don't need an ARM computer to run
+it**. QEMU emulates the whole machine, so it runs on macOS, Linux and Windows,
+on Intel/AMD as well as ARM hosts. The only difference is speed:
+
+| Your computer | How QEMU runs Bifrost | Speed |
+|---|---|---|
+| Apple Silicon Mac (M1 and later) | directly on the CPU, through Apple's Hypervisor framework (`hvf`) | fast |
+| Linux on ARM64 | directly on the CPU, through KVM (`kvm`), *untested* | fast |
+| **Intel/AMD PC (Linux, Windows), Intel Mac** | **emulated**: QEMU translates every ARM instruction (`tcg`) | slower, but usable |
+
+### Option 1: run a ready-made kernel (just QEMU needed)
+
+The whole OS (kernel, font and every program) is one file, `build/kernel.elf`.
+If you have that file, you only need QEMU.
+
+**Install QEMU:**
+
+| System | Command |
+|---|---|
+| macOS | `brew install qemu` |
+| Debian, Ubuntu | `sudo apt install qemu-system-arm qemu-utils` |
+| Fedora | `sudo dnf install qemu-system-aarch64 qemu-img` |
+| Arch | `sudo pacman -S qemu-system-aarch64 qemu-img` |
+| Windows | the installer from [qemu.org/download](https://www.qemu.org/download/#windows) |
+
+**Make a disk** (once; it keeps your files between runs):
+
+```sh
+qemu-img create -f raw disk.img 32M
+```
+
+**Run it** (in the folder with `kernel.elf` and `disk.img`). This works on
+every host, Intel/AMD included:
+
+```sh
+qemu-system-aarch64 -machine virt,gic-version=3 -accel tcg -cpu cortex-a72 -m 128M \
+  -device ramfb -global virtio-mmio.force-legacy=false -device virtio-keyboard-device \
+  -rtc base=localtime \
+  -drive file=disk.img,if=none,format=raw,id=disk -device virtio-blk-device,drive=disk \
+  -serial stdio -kernel kernel.elf
+```
+
+On Windows, write it on one line (without the `\`).
+
+**Faster, on an ARM host:** replace `-accel tcg -cpu cortex-a72` with
+`-accel hvf -cpu host` on an Apple Silicon Mac, or `-accel kvm -cpu host` on
+ARM64 Linux.
+
+What each part means:
+
+| Option | Why |
+|---|---|
+| `-machine virt,gic-version=3` | the board Bifrost is written for, with the GICv3 interrupt controller |
+| `-accel tcg -cpu cortex-a72` | emulate an ARMv8 CPU (`hvf`/`kvm` + `host` = use the real one) |
+| `-m 128M` | the amount of RAM Bifrost expects |
+| `-device ramfb` | the screen |
+| `-device virtio-keyboard-device` (+ the `-global` before it) | the keyboard, as a modern virtio device |
+| `-rtc base=localtime` | the clock on the taskbar shows your local time |
+| `-drive ... -device virtio-blk-device` | the disk, `disk.img`, as a virtio block device |
+| `-serial stdio` | the kernel's log, in your terminal |
+| `-kernel kernel.elf` | QEMU loads the kernel into RAM and starts it: no boot loader needed |
+
+### Option 2: build it from source
+
+You need Odin, Clang, LLD (the LLVM linker), Python 3 and QEMU:
+
+```sh
+# macOS
+brew install qemu odin llvm lld     # clang comes with Xcode's command line tools
+
+# Debian / Ubuntu (get Odin from https://odin-lang.org/docs/install/)
+sudo apt install qemu-system-arm clang lld llvm make python3
+```
+
+Then, in the project folder:
+
+```sh
+make run              # build everything and boot it (Apple Silicon Mac: uses hvf)
+make run ACCEL=tcg    # everywhere else: Intel/AMD hosts, Intel Macs, Linux
+make run ACCEL=kvm    # ARM64 Linux
+make debug            # boot paused, waiting for a debugger on port 1234
+make test             # the host tests for lib/ (on your machine, no QEMU)
+make clean            # delete build/ (the disk, build/disk.img, too)
+```
+
+The Makefile uses `hvf` by default, which only exists on macOS, so **on any
+other computer add `ACCEL=tcg`**, or QEMU won't start. `make run` creates an
+empty 32 MB `build/disk.img` the first time.
+
+To debug with lldb: `make debug`, then in another terminal
+`lldb build/kernel.elf` and `gdb-remote 1234`.
+
+### Using the window
+
+QEMU opens a window with Bifrost's screen. **Type into that window**; the
+terminal you started it from shows the kernel's log (the serial port), but
+doesn't take keyboard input.
+
+A first tour:
+
+1. The disk starts empty. In the shell, type `seed` and press `y`: it formats
+   the disk and fills it with sample folders and files. (Or `format` for an
+   empty file system.) Then `cd /`.
+2. Press **Cmd+Space**, type `fi`, press Enter: the file explorer opens. Move
+   with Up/Down, open a folder with Enter (`..` at the top goes back up).
+3. **Cmd+1** goes back to the terminal (the first name on the taskbar). Change
+   something, say `rm /home/user/Documents/todo.md`, and watch the explorer
+   update.
+4. To stop: `shutdown` (Bifrost powers off and QEMU exits), or close the window.
+
+The screen is 2880×1760 pixels, made for a Retina display; on a smaller
+screen QEMU's window is larger than the display (use QEMU's *View* menu to
+zoom out).
+
+### If something goes wrong
+
+- **The window stays black (macOS).** QEMU's Cocoa window sometimes doesn't
+  show the screen at first. Switch to another console in QEMU's *View* menu and
+  back, and it appears.
+- **"invalid accelerator hvf"** or **"hvf not supported"**: you're not on an
+  Apple Silicon Mac. Use `make run ACCEL=tcg`, or the command from option 1.
+- **`ls` says "no file system"**: the disk is empty. Run `format` or `seed`.
+- **`tools/focus-qemu.sh` errors on Linux**: it only brings QEMU's window to
+  the front on macOS; the error is harmless.
+- **It's slow.** On an Intel/AMD host that's emulation, and expected.
+
+### Sharing your own build
+
+After `make`, give people `build/kernel.elf` (about 680 KB) together with the
+commands from option 1. For example, attach it to a release on GitHub. Nothing
+else is needed: the font and every program are inside the kernel image, and
+the kernel copies the programs onto the disk the first time it's formatted.
+
+## Using the shell
+
+```
+bf:/> help                  the list of commands
+bf:/> seed                  format the disk and fill it with sample files (asks [y]es / [n]o)
+bf:/> cd /home/user         folders work as you'd expect...
+bf:/home/user> ls           ...folders in purple, files with their sizes
+bf:/home/user> cat Documents/todo.md
+bf:/home/user> write note.txt remember the milk
+bf:/home/user> files .      open the file explorer here (the shell waits: Cmd+Q closes it)
+bf:/home/user> ls /bin      the programs: files on the disk
+bf:/home/user> /bin/pwd     run one by its path
+bf:/home/user> shutdown     turn the machine off (or `quit`: close just this shell and its terminal)
+```
+
+Up/Down recall earlier lines, Tab completes names (commands from `/bin`,
+the rest from their folder), Left/Right/Home/End edit the line, Ctrl+C stops
+the running program, Shift+Up/Down scroll back. A name with a `/` in it runs
+that file: `./tool`, `/bin/ls`. The shell runs `/bin/NAME` if it exists;
+only `cd` and `quit` are built in, because they change the shell itself.
+
+**Keys that work everywhere** (Cmd is the Mac's Command key; on a PC keyboard,
+the Windows key):
+
+| Keys | What they do |
+|---|---|
+| Cmd+Space | open the launcher (type to search, Up/Down, Enter) |
+| Cmd+1 .. Cmd+9 | focus the Nth program on the taskbar |
+| Cmd+Q | close the focused program (and everything it started) |
+| Esc | unfocus: keys go nowhere until you focus a window |
+| Cmd+Arrow | move the focused window (with Shift: in small steps) |
+| Cmd+Alt+Arrow | resize it (its right and bottom edges) |
+
+The programs (in `/bin`, each its own ELF file with its own address space):
+
+| Program | What it is |
+|---|---|
+| `taskbar` | the strip at the top: open programs, the date and time, the uptime |
+| `terminal` | a window that draws a character grid it shares with its child, and sends it the keys |
+| `shell` | the shell: runs in a terminal, reads lines, starts programs with `spawn` and `wait` |
+| `launcher` | Cmd+Space: a search field and the programs to open |
+| `files` | the file explorer: a folder on the left, a preview on the right, live updates (`fs_watch`) |
+| `ls`, `cat`, `write`, `mkdir`, `rm`, `pwd` | the file commands, through the file system calls |
+| `help`, `clear` | the list of commands; empty the screen |
+| `format` | puts an empty file system on the disk (asks `[y]es / [n]o` first) |
+| `seed` | formats, then makes `/etc`, `/var/log`, `/usr/share` and a home folder with notes, meetings, a budget, recipes, code projects, pictures, music and downloads |
+| `shutdown` | powers the machine off |
+
+## The disk
+
+`make run` attaches `build/disk.img` as a virtio disk. `format` puts an empty
+Bifrost file system (BFFS, `lib/fs`) on it: block 0 is the superblock (where
+everything is), then a bitmap of used inodes, a bitmap of used blocks, the
+inode table (64 inodes per block), and the data blocks, the first of which is
+the root folder. An inode is a file without its name (type, size, and which
+blocks hold its bytes); a folder is a file of (name, inode) entries.
+
+The kernel mounts the disk at boot and copies each program it carries into
+`/bin` if it's missing or different, so the disk always has the current
+programs. Programs use files through file descriptors; a failed call returns
+an error code (`fs.Error`) so the program can say why. Every change to the
+disk bumps a counter and wakes the programs that called `fs_watch()`, which is
+how the explorer updates by itself.
+
+## How it's organized
+
+```
+boot/        assembly: the entry point, exception vectors, MMU and cache
+             helpers, a fast copy routine
+kernel/      the kernel (Odin)
+  arch/      ARM64: page tables, trap frames, exception decoding
+  board/     QEMU virt's memory map
+  drivers/   gic, timer, uart, virtio, keyboard, disk, ramfb
+  main.odin  kmain: the boot sequence
+  pages, heap, user, user_elf   memory: the page pool, the kernel heap,
+             program address spaces, the ELF loader
+  tasks, time, traps, syscalls  tasks, the scheduler, the timer, the
+             exception handlers and system calls
+  compositor, screen, keys      windows, the framebuffer, global shortcuts
+  shm        shared memory between programs
+  fs_*, disk_syscalls           the file system: cache, files, folders, /bin
+programs/    user programs, each built and linked separately
+  std/       their standard library and startup code
+lib/         pure packages, shared and tested on the host
+  abi/       what the kernel and programs agree on (key events, the grid, ...)
+  elf/ fs/ heap/ font/ numfmt/
+tests/       host tests for lib/: `make test`
+assets/      the pre-rendered font (JetBrains Mono, 24, 26 and 28 px)
+docs/        the screenshot, notes
+tools/       make-font.py, check-frames.py, focus-qemu.sh
+linker.ld    the kernel's memory layout
+```
+
+The kernel starts at `0x40080000`. Programs live at virtual address
+`0x1_0000_0000`, their window's pixels at +512 MB and shared memory at +768 MB,
+each in its own page table, which shares the kernel's mappings (kernel-only)
+so the kernel can run while any program's table is active.
+
+**Kernel stacks are virtually mapped**, like a program's memory. Level-1
+entry 2 of the kernel's table is a 1 GB *stack area* at `0x8000_0000`, cut
+into 32 KB slots: slot *n* belongs to task *n*, so there can be 32768 tasks.
+Each slot has a 16 KB stack at the top (the boot stack, `kmain`'s, is slot 0)
+and a **hole** below it: 16 KB of addresses with no table entry, so no RAM is
+spent on it. The RAM behind a stack is 4 pool pages, mapped into its slot the
+first time the slot is used. Every program's table shares the area's tables,
+so a system call runs on the program's kernel stack without switching tables.
+
+An overflow walks into the hole and faults instead of overwriting anything;
+the fault switches to a separate crash stack (16 KB in `.bss`) and reports
+it. After every kernel link, `tools/check-frames.py` fails the build if any
+procedure's stack frame is over 16 KB, so no frame can jump over a hole.
+
+### Adding a user program
+
+1. Create `programs/NAME/main.odin` with an exported `program_main`
+   (copy `programs/pwd` for a command, `programs/files` for a window).
+2. Add `NAME` to `PROGRAMS` in the `Makefile`.
+3. Add it to `kernel/user_elf.odin` (a `#load` line and an entry in `PROGRAMS`).
+4. For the launcher, add it to `ENTRIES` in `programs/launcher/main.odin`.
+
+### Changing the font
+
+`tools/make-font.py` renders JetBrains Mono into `assets/font-*.bin`. Edit its
+sizes or pass another `.ttf` and run it (it needs `pip install pillow`). The
+output is kept in the project, so a normal build doesn't need it.
+
+## Credits
+
+- Font: [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), Copyright 2020
+  The JetBrains Mono Project Authors, under the SIL Open Font License 1.1.
+- Colors: the [Rosé Pine](https://rosepinetheme.com) palette (terminal,
+  explorer) and [Catppuccin](https://catppuccin.com) Mocha (desktop, frames,
+  launcher).
 
 ## How it was made
 

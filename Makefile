@@ -23,7 +23,12 @@ POOL_SYMS := --defsym=POOL_BASE=$(POOL_BASE) --defsym=POOL_SIZE=$(POOL_SIZE)
 # The disk: a 32 MB file on the Mac that QEMU shows the OS as a virtio disk.
 # (DISK must come before QEMU: := fills in variables right here, once.)
 DISK ?= $(BUILD)/disk.img
-QEMU := qemu-system-aarch64 -name Bifrost -machine virt,gic-version=3 -accel hvf -cpu host -m 128M -serial stdio \
+# ACCEL: hvf runs the guest directly on an Apple Silicon Mac's CPU. Anywhere
+# else use `make run ACCEL=tcg` (QEMU translates every ARM instruction), or
+# ACCEL=kvm on ARM64 Linux.
+ACCEL ?= hvf
+CPU := $(if $(filter tcg,$(ACCEL)),cortex-a72,host)
+QEMU := qemu-system-aarch64 -name Bifrost -machine virt,gic-version=3 -accel $(ACCEL) -cpu $(CPU) -m 128M -serial stdio \
         -device ramfb -global virtio-mmio.force-legacy=false -device virtio-keyboard-device \
         -rtc base=localtime \
         -drive file=$(DISK),if=none,format=raw,id=disk -device virtio-blk-device,drive=disk
